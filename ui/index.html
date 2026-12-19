@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LoopBuddy</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="panel">
+      <header class="head">
+        <img class="app-icon" src="icon.png" alt="" />
+        <div class="brand">
+          <div class="ttl">LoopBuddy</div>
+          <div class="sub">
+            <span class="dot" id="status-dot" aria-hidden="true"></span>
+            <span id="status-label">正在检查本地状态…</span>
+          </div>
+        </div>
+        <label class="switch" title="启动或停止本机代理">
+          <input type="checkbox" id="power-toggle" aria-label="启动或停止本机代理" />
+          <span class="slider"></span>
+        </label>
+      </header>
+
+      <div class="body">
+        <section>
+          <div class="lab">接入</div>
+          <div class="grp">
+            <div class="row">
+              <span class="k">地址</span>
+              <code class="val mono" id="base-url">http://127.0.0.1:18766/v1</code>
+              <button class="btn" id="copy-url-btn" type="button">复制</button>
+            </div>
+            <div class="row">
+              <span class="k">密钥</span>
+              <code class="val mono" id="api-key-display">wb_••••••••</code>
+              <button class="btn" id="toggle-key-btn" type="button">显示</button>
+              <button class="btn" id="copy-key-btn" type="button">复制</button>
+              <button class="btn" id="rotate-key-btn" type="button">轮换</button>
+            </div>
+            <div class="row">
+              <span class="k">版本</span>
+              <span class="val">
+                <span class="seg" role="radiogroup" aria-label="WorkBuddy 版本">
+                  <button type="button" class="seg-btn active" data-variant="cn" id="var-cn">国内版</button>
+                  <button type="button" class="seg-btn" data-variant="global" id="var-global">国际版</button>
+                </span>
+              </span>
+            </div>
+            <div class="row">
+              <span class="k">端口</span>
+              <input
+                class="port-input mono"
+                id="port-input"
+                type="number"
+                min="1024"
+                max="65535"
+                value="18766"
+                aria-label="监听端口"
+              />
+              <button class="btn" id="apply-port-btn" type="button">更改</button>
+            </div>
+          </div>
+        </section>
+
+        <section>
+          <div class="lab">额度</div>
+          <div class="grp qwrap">
+            <div class="qnum">
+              <span id="quota-remaining">--</span>
+              <small id="quota-total">credits</small>
+            </div>
+            <div class="bar" aria-hidden="true"><i id="quota-bar-fill"></i></div>
+            <div id="pkg-list"></div>
+          </div>
+        </section>
+
+        <section class="models">
+          <div class="lab-row">
+            <span class="lab">可用模型 · <span id="model-count">0</span></span>
+            <button class="btn" id="refresh-btn" type="button">刷新</button>
+          </div>
+          <div class="search">
+            <input
+              id="model-search"
+              type="search"
+              placeholder="搜索模型"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="搜索模型"
+            />
+          </div>
+          <ul class="list" id="model-list">
+            <li class="model-empty">等待加载模型列表…</li>
+          </ul>
+        </section>
+      </div>
+
+      <footer class="foot">
+        <span>累计请求 <b id="req-count">0</b></span>
+        <span>错误 <b id="err-count">0</b></span>
+        <span class="account" id="account-line">等待读取本机 WorkBuddy 凭证…</span>
+      </footer>
+
+      <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,24 @@
+# Rust
+/target
+
+# Frontend / Node
+node_modules/
+ui/dist/
+*.tsbuildinfo
+
+# Tauri generated files
+src-tauri/gen/
+
+# Local design drafts
+design-demos/
+
+# macOS
+.DS_Store
+*.app
+*.dmg
+
+# Local secrets / runtime configs
+*.key
+*.pem
+.env
+.env.*

@@ -1,0 +1,14 @@
+[package]
+name = "loopbuddy-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight headless CLI for testing and running loopbuddy."
+
+[dependencies]
+loopbuddy-core = { path = "../loopbuddy-core" }
+clap = { version = "4", features = ["derive"] }
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
