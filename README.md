@@ -22,7 +22,7 @@ LoopBuddy 是一个轻量的 macOS 菜单栏应用（Rust + Axum + Tauri v2）�
 
 在 [Releases](../../releases) 页面下载对应平台的桌面安装包（macOS DMG、Windows MSI/EXE、Linux DEB/AppImage）。macOS 最低版本为 12。
 
-新版发行流程将为每种原生架构生成独立的 CLI：
+从 [v0.1.2](https://github.com/Audrey-cn/loopbuddy/releases/tag/v0.1.2) 起，每种原生架构都有独立的 CLI：
 
 | 平台 | CLI 发行文件（`<version>` 为实际版本号） |
 | --- | --- |
@@ -31,7 +31,7 @@ LoopBuddy 是一个轻量的 macOS 菜单栏应用（Rust + Axum + Tauri v2）�
 | Linux x64 | `loopbuddy-cli-<version>-linux-x64` |
 | Windows x64 | `loopbuddy-cli-<version>-windows-x64.exe` |
 
-macOS 和 Linux 下载后需要授予执行权限（`chmod +x <文件名>`），可改名为 `loopbuddy-cli` 后调用。旧版 v0.1.1 的无平台后缀 `loopbuddy-cli` 经复核是 macOS ARM64 二进制，Windows 有单独的 `loopbuddy-cli.exe`。其他平台使用源码构建，直到包含新版 CLI 产物的 Release 发布。
+macOS 和 Linux 下载后需要授予执行权限（`chmod +x <文件名>`），可改名为 `loopbuddy-cli` 后调用。旧版 v0.1.1 的无平台后缀 `loopbuddy-cli` 经复核是 macOS ARM64 二进制，Windows 有单独的 `loopbuddy-cli.exe`。旧版其他平台可从源码构建；v0.1.2 起可下载对应架构的 CLI。
 
 ### 从源码构建
 
