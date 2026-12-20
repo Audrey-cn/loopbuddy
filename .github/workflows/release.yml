@@ -90,7 +90,7 @@ jobs:
       - name: Prepare release assets
         run: |
           mkdir -p dist
-          find artifacts -type f \( -name "*.dmg" -o -name "*.msi" -o -name "*.exe" -o -name "*.deb" -o -name "*.AppImage" \) -exec cp {} dist/ \;
+          find artifacts -type f \( -name "LoopBuddy*" -o -name "loopbuddy*" \) \( -name "*.dmg" -o -name "*.msi" -o -name "*.exe" -o -name "*.deb" -o -name "*.AppImage" \) -exec cp {} dist/ \;
           ls -la dist
       - uses: softprops/action-gh-release@v2
         with:
