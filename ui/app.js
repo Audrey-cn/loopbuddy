@@ -1,5 +1,6 @@
 (() => {
   const invoke = window.__TAURI__?.core?.invoke;
+  const listen = window.__TAURI__?.event?.listen;
 
   const els = {
     statusDot: document.getElementById("status-dot"),
@@ -27,12 +28,25 @@
     modelSearch: document.getElementById("model-search"),
     modelList: document.getElementById("model-list"),
     toast: document.getElementById("toast"),
+    appVersion: document.getElementById("app-version"),
+    checkUpdateBtn: document.getElementById("check-update-btn"),
+    updateCard: document.getElementById("update-card"),
+    updateTitleText: document.getElementById("update-title-text"),
+    updateNotes: document.getElementById("update-notes"),
+    updateBarWrap: document.getElementById("update-bar-wrap"),
+    updateBarFill: document.getElementById("update-bar-fill"),
+    updateStatus: document.getElementById("update-status"),
+    installUpdateBtn: document.getElementById("install-update-btn"),
+    updateDismissBtn: document.getElementById("update-dismiss-btn"),
   };
 
   let currentState = null;
   let allModels = [];
   let revealKey = false;
   let toastTimer = null;
+  let updateInfo = null;
+  let updateBusy = false;
+  let updateDismissed = false;
 
   const fmtInt = (n) => Number(n).toLocaleString("en-US", { maximumFractionDigits: 0 });
   const fmt2 = (n) =>
@@ -242,6 +256,100 @@
     }
   }
 
+  function fmtBytes(n) {
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+    return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  }
+
+  function renderUpdateCard() {
+    const hasUpdate = Boolean(updateInfo && updateInfo.available);
+    const show = hasUpdate && !updateDismissed && !updateBusy;
+    els.updateCard.hidden = !(hasUpdate && !updateDismissed);
+    els.checkUpdateBtn.classList.toggle("available", hasUpdate);
+    if (!hasUpdate) {
+      els.checkUpdateBtn.textContent = "检查更新";
+      return;
+    }
+    els.checkUpdateBtn.textContent = `有更新 v${updateInfo.version}`;
+    els.updateTitleText.textContent = `发现新版本 v${updateInfo.version}`;
+    els.updateNotes.textContent = updateInfo.notes || `更新到 v${updateInfo.version}，重启后生效。`;
+    if (!updateBusy) {
+      els.updateStatus.textContent = `当前 v${updateInfo.currentVersion}`;
+      els.installUpdateBtn.disabled = false;
+      els.installUpdateBtn.textContent = "下载并重启更新";
+      els.updateDismissBtn.disabled = false;
+      els.updateDismissBtn.hidden = false;
+    }
+    void show;
+  }
+
+  function setUpdateUi(phase, message, pct) {
+    els.updateCard.hidden = false;
+    els.updateDismissBtn.hidden = true;
+    els.installUpdateBtn.disabled = true;
+    els.installUpdateBtn.textContent =
+      phase === "installing" ? "正在安装…" :
+      phase === "restarting" ? "正在重启…" : "下载中…";
+    els.updateStatus.textContent = message || "";
+    if (typeof pct === "number" && Number.isFinite(pct)) {
+      els.updateBarWrap.hidden = false;
+      els.updateBarFill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    } else if (phase === "installing" || phase === "restarting") {
+      els.updateBarWrap.hidden = false;
+      els.updateBarFill.style.width = "100%";
+    }
+  }
+
+  async function runCheckUpdate(silent) {
+    if (!invoke) return null;
+    if (!silent) {
+      els.checkUpdateBtn.disabled = true;
+      els.checkUpdateBtn.textContent = "检查中…";
+    }
+    try {
+      const res = await invoke("check_update");
+      updateInfo = res;
+      if (res.currentVersion) {
+        els.appVersion.textContent = `v${res.currentVersion}`;
+      }
+      if (res.available) {
+        if (!silent) updateDismissed = false;
+        renderUpdateCard();
+        if (!silent) showToast(`发现新版本 v${res.version}`);
+      } else {
+        updateDismissed = false;
+        renderUpdateCard();
+        if (!silent) showToast(`已是最新版本 v${res.currentVersion}`);
+      }
+      return res;
+    } catch (err) {
+      if (!silent) {
+        showToast(`检查更新失败：${String(err).replace(/^Error:\s*/, "")}`);
+      }
+      return null;
+    } finally {
+      els.checkUpdateBtn.disabled = false;
+      renderUpdateCard();
+    }
+  }
+
+  async function installUpdate() {
+    if (!invoke || updateBusy || !updateInfo?.available) return;
+    updateBusy = true;
+    updateDismissed = false;
+    updateInfo = { ...updateInfo, available: true };
+    setUpdateUi("downloading", `正在下载 v${updateInfo.version}…`, 0);
+    try {
+      await invoke("install_update_and_restart");
+    } catch (err) {
+      updateBusy = false;
+      renderUpdateCard();
+      showToast(`更新失败：${String(err).replace(/^Error:\s*/, "")}`);
+    }
+  }
+
   async function refreshState() {
     if (!invoke) return;
     const snap = await invoke("get_state");
@@ -366,17 +474,72 @@
     }
   });
 
+  els.checkUpdateBtn.addEventListener("click", () => {
+    updateDismissed = false;
+    runCheckUpdate(false);
+  });
+
+  els.updateDismissBtn.addEventListener("click", () => {
+    updateDismissed = true;
+    els.updateCard.hidden = true;
+  });
+
+  els.installUpdateBtn.addEventListener("click", installUpdate);
+
+  if (listen) {
+    listen("update-available", (event) => {
+      updateInfo = event.payload;
+      if (updateInfo?.currentVersion) els.appVersion.textContent = `v${updateInfo.currentVersion}`;
+      updateDismissed = false;
+      renderUpdateCard();
+      showToast(`发现新版本 v${updateInfo.version}`);
+    }).catch(() => {});
+    listen("update-none", () => {
+      updateInfo = { currentVersion: (updateInfo?.currentVersion ?? "").replace(/^v/, ""), available: false };
+      renderUpdateCard();
+      showToast("已是最新版本");
+    }).catch(() => {});
+    listen("update-error", (event) => {
+      showToast(`检查更新失败：${event.payload || "网络错误"}`);
+    }).catch(() => {});
+    listen("update-progress", (event) => {
+      const p = event.payload || {};
+      const dl = Number(p.downloaded) || 0;
+      const total = p.contentLength ? Number(p.contentLength) : null;
+      if (p.phase === "started") {
+        updateBusy = true;
+        setUpdateUi("downloading", p.message || "正在准备下载…", 0);
+      } else if (p.phase === "downloading") {
+        updateBusy = true;
+        const pct = total && total > 0 ? (dl / total) * 100 : null;
+        const msg = total && total > 0
+          ? `正在下载 v${p.version} · ${fmtBytes(dl)} / ${fmtBytes(total)}（${pct.toFixed(0)}%）`
+          : `正在下载 v${p.version} · ${fmtBytes(dl)}`;
+        setUpdateUi("downloading", msg, pct ?? undefined);
+      } else if (p.phase === "installing") {
+        updateBusy = true;
+        setUpdateUi("installing", p.message || "正在安装并重启…", 100);
+      } else if (p.phase === "restarting") {
+        updateBusy = true;
+        setUpdateUi("restarting", p.message || "正在重启 LoopBuddy…", 100);
+      }
+    }).catch(() => {});
+  }
+
   async function boot() {
     if (!invoke) {
       els.statusLabel.textContent = "预览模式（未连接 Tauri 运行时）";
       return;
     }
     try {
+      const ver = await invoke("get_app_version").catch(() => null);
+      if (ver) els.appVersion.textContent = `v${ver}`;
       await refreshState();
       await refreshUpstream();
     } catch (err) {
       showToast(`初始化失败：${err}`);
     }
+    runCheckUpdate(true);
     setInterval(() => {
       refreshState().catch(() => {});
     }, 5000);

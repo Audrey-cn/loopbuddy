@@ -94,6 +94,15 @@ body {
   letter-spacing: -0.01em;
 }
 
+.ver {
+  margin-left: 4px;
+  font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--faint);
+  letter-spacing: 0;
+}
+
 .sub {
   font-size: 11.5px;
   color: var(--sub);
@@ -507,6 +516,112 @@ body {
   display: block;
 }
 
+/* ---------- update card ---------- */
+.update-card {
+  background: var(--grp);
+  border-radius: 10px;
+  box-shadow: 0 0 0 0.5px var(--ring), 0 0 0 1px var(--accent-soft) inset;
+  padding: 9px 12px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.update-card[hidden] {
+  display: none;
+}
+
+.update-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.update-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.update-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+
+.update-close {
+  font-size: 11px;
+  color: var(--sub);
+}
+
+.update-notes {
+  font-size: 11.5px;
+  color: var(--sub);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 66px;
+  overflow-y: auto;
+  user-select: text;
+}
+
+.update-notes:empty {
+  display: none;
+}
+
+.update-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--track);
+  overflow: hidden;
+}
+
+.update-bar i {
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width 160ms ease;
+}
+
+.update-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.update-status {
+  font-size: 11px;
+  color: var(--sub);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.update-action {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+}
+
+.update-action:disabled {
+  background: var(--track);
+  color: var(--sub);
+}
+
 /* ---------- footer ---------- */
 .foot {
   display: flex;
@@ -538,6 +653,16 @@ body {
 
 .foot .account.error {
   color: var(--danger);
+}
+
+.foot-update {
+  font-size: 11px;
+  color: var(--link);
+}
+
+.foot-update.available {
+  color: var(--accent);
+  font-weight: 600;
 }
 
 /* ---------- toast ---------- */

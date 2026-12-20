@@ -1,10 +1,12 @@
 use std::str::FromStr;
+use serde::Serialize;
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, State, WindowEvent,
+    AppHandle, Emitter, Manager, PhysicalPosition, State, WindowEvent,
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
+use tauri_plugin_updater::UpdaterExt;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use loopbuddy_core::{
@@ -97,6 +99,142 @@ async fn refresh_quota(state: State<'_, AppBridgeState>) -> Result<CreditsInfo, 
         .fetch_credits()
         .await
         .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateCheckResult {
+    current_version: String,
+    available: bool,
+    version: Option<String>,
+    date: Option<String>,
+    notes: Option<String>,
+}
+
+async fn check_update_inner(app: &AppHandle) -> Result<UpdateCheckResult, String> {
+    let current_version = app.package_info().version.to_string();
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    match updater.check().await.map_err(|e| e.to_string())? {
+        Some(update) => Ok(UpdateCheckResult {
+            current_version,
+            available: true,
+            version: Some(update.version.clone()),
+            date: update
+                .date
+                .map(|d| d.to_string()),
+            notes: update.body.clone(),
+        }),
+        None => Ok(UpdateCheckResult {
+            current_version,
+            available: false,
+            version: None,
+            date: None,
+            notes: None,
+        }),
+    }
+}
+
+#[tauri::command]
+fn get_app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
+    check_update_inner(&app).await
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateProgress {
+    phase: String,
+    downloaded: u64,
+    content_length: Option<u64>,
+    version: Option<String>,
+    message: Option<String>,
+}
+
+#[tauri::command]
+async fn install_update_and_restart(
+    app: AppHandle,
+    state: State<'_, AppBridgeState>,
+) -> Result<(), String> {
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "没有可用更新".to_string())?;
+    let version = update.version.clone();
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgress {
+            phase: "started".into(),
+            downloaded: 0,
+            content_length: None,
+            version: Some(version.clone()),
+            message: Some(format!("正在准备下载 v{version}…")),
+        },
+    );
+    let mut downloaded: u64 = 0;
+    let mut last_emit: u64 = 0;
+    let mut content_length: Option<u64> = None;
+    let emit_handle = app.clone();
+    let emit_version = version.clone();
+    update
+        .download_and_install(
+            move |chunk_len, total_len| {
+                downloaded += chunk_len as u64;
+                if total_len.is_some() {
+                    content_length = total_len;
+                }
+                if downloaded.saturating_sub(last_emit) >= 64 * 1024 || downloaded == last_emit {
+                    last_emit = downloaded;
+                    let _ = emit_handle.emit(
+                        "update-progress",
+                        UpdateProgress {
+                            phase: "downloading".into(),
+                            downloaded,
+                            content_length,
+                            version: Some(emit_version.clone()),
+                            message: None,
+                        },
+                    );
+                }
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgress {
+            phase: "installing".into(),
+            downloaded,
+            content_length,
+            version: Some(version.clone()),
+            message: Some(format!("已下载 v{version}，正在安装并重启…")),
+        },
+    );
+    let _ = state.manager.stop_server().await;
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgress {
+            phase: "restarting".into(),
+            downloaded,
+            content_length,
+            version: Some(version),
+            message: Some("安装完成，正在重启 LoopBuddy…".into()),
+        },
+    );
+    app.restart();
+}
+
+#[tauri::command]
+async fn restart_app(app: AppHandle, state: State<'_, AppBridgeState>) -> Result<(), String> {
+    let _ = state.manager.stop_server().await;
+    app.restart();
 }
 
 #[tauri::command]
@@ -249,6 +387,7 @@ pub fn run() {
     let startup_manager = manager.clone();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppBridgeState { manager })
         .invoke_handler(tauri::generate_handler![
             get_state,
@@ -258,6 +397,10 @@ pub fn run() {
             rotate_api_key,
             refresh_models,
             refresh_quota,
+            get_app_version,
+            check_update,
+            install_update_and_restart,
+            restart_app,
             hide_popover,
             copy_to_clipboard,
         ])
@@ -268,9 +411,14 @@ pub fn run() {
             let open_item = MenuItem::with_id(app, "open", "显示/隐藏面板", true, None::<&str>)?;
             let toggle_item =
                 MenuItem::with_id(app, "toggle", "启动 / 停止服务", true, None::<&str>)?;
+            let check_update_item =
+                MenuItem::with_id(app, "check-update", "检查更新", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 LoopBuddy", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &toggle_item, &sep, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[&open_item, &toggle_item, &check_update_item, &sep, &quit_item],
+            )?;
 
             let tray_icon = Image::from_bytes(include_bytes!("../icons/tray-template.png"))?;
 
@@ -292,6 +440,27 @@ pub fn run() {
                             }
                             let snap = state.manager.snapshot().await;
                             update_tray_tooltip(&handle, &snap);
+                        });
+                    }
+                    "check-update" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            match check_update_inner(&handle).await {
+                                Ok(res) if res.available => {
+                                    let _ = handle.emit("update-available", res);
+                                }
+                                Ok(_) => {
+                                    let _ = handle.emit("update-none", ());
+                                }
+                                Err(err) => {
+                                    warn!("update check failed: {err}");
+                                    let _ = handle.emit("update-error", err);
+                                }
+                            }
                         });
                     }
                     "quit" => {

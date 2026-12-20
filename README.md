@@ -13,6 +13,7 @@ LoopBuddy 是一个轻量的 macOS 菜单栏应用（Rust + Axum + Tauri v2）�
 - **模型列表带倍率与优惠标签**：显示 `0.29x` 这类积分倍率、夜间折扣 / 限时免费 / 订阅优先等官方标签，折扣生效时显示折后价并划掉原价
 - **额度实时读取**：剩余积分、套餐明细
 - **极简面板**：原生毛玻璃，亮/暗跟随系统；一键开关、复制地址与密钥、轮换密钥、切换国内版 / 国际版、搜索模型、点击复制模型 ID
+- **应用内自动更新**：面板底部和菜单栏都可一键检查更新，发现新版本后可直接在应用内下载、校验签名并重启生效（无需手动重装）
 - **无头 CLI**：`status` / `models` / `quota` / `serve` / `rotate-key`
 
 ## 安装
@@ -98,6 +99,12 @@ curl http://127.0.0.1:18766/v1/chat/completions \
 - 本地 API 密钥使用常数时间比较；日志、错误信息与调试输出均不包含密钥或 Token
 - 对 WorkBuddy 桌面端的凭证文件**严格只读**；刷新后的 Token 只保存在 LoopBuddy 自己的 `0600` 缓存文件中
 - 本项目与 WorkBuddy / Tencent 官方无关，仅读取本机已登录桌面端的本地数据
+
+## 应用内更新
+
+- 面板右上角显示当前版本号；点击面板底部 **检查更新**（或菜单栏里的 **检查更新**）即可手动检查 GitHub Releases 上的 `latest.json`。
+- 发现新版本后，面板顶部会出现更新卡片，点击 **下载并重启更新** 会自动下载更新包、校验 minisign 签名、替换应用并重启。
+- 所有发布包由 CI 使用仓库 Secrets 中的 `TAURI_SIGNING_PRIVATE_KEY` 签名，公钥内置于 `src-tauri/tauri.conf.json`。私钥仅保存在本地 `~/.config/loopbuddy/updater.key` 和 GitHub Actions Secrets，绝不入库。
 
 ## 项目结构
 

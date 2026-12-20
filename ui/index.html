@@ -11,7 +11,7 @@
       <header class="head">
         <img class="app-icon" src="icon.png" alt="" />
         <div class="brand">
-          <div class="ttl">LoopBuddy</div>
+          <div class="ttl">LoopBuddy <span class="ver" id="app-version">v--</span></div>
           <div class="sub">
             <span class="dot" id="status-dot" aria-hidden="true"></span>
             <span id="status-label">正在检查本地状态…</span>
@@ -24,6 +24,22 @@
       </header>
 
       <div class="body">
+        <section class="update-card" id="update-card" hidden>
+          <div class="update-head">
+            <span class="update-title">
+              <span class="update-dot" aria-hidden="true"></span>
+              <span id="update-title-text">发现新版本</span>
+            </span>
+            <button class="btn update-close" id="update-dismiss-btn" type="button" aria-label="关闭更新提示">关闭</button>
+          </div>
+          <div class="update-notes" id="update-notes"></div>
+          <div class="update-bar" id="update-bar-wrap" hidden aria-hidden="true"><i id="update-bar-fill"></i></div>
+          <div class="update-foot">
+            <span class="update-status" id="update-status"></span>
+            <button class="btn update-action" id="install-update-btn" type="button">下载并重启更新</button>
+          </div>
+        </section>
+
         <section>
           <div class="lab">接入</div>
           <div class="grp">
@@ -98,6 +114,7 @@
       </div>
 
       <footer class="foot">
+        <button class="btn foot-update" id="check-update-btn" type="button">检查更新</button>
         <span>累计请求 <b id="req-count">0</b></span>
         <span>错误 <b id="err-count">0</b></span>
         <span class="account" id="account-line">等待读取本机 WorkBuddy 凭证…</span>

@@ -55,6 +55,9 @@ jobs:
       - name: Build Tauri app
         working-directory: src-tauri
         shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           if [ "${{ runner.os }}" = "Linux" ]; then
             tauri build --bundles deb,appimage ${{ matrix.args }}
@@ -63,6 +66,8 @@ jobs:
           else
             tauri build --bundles app,dmg ${{ matrix.args }}
           fi
+          # Find generated updater signatures to verify signing ran
+          find ../target -name '*.sig' -maxdepth 6 -print || true
 
       - name: Build CLI
         run: cargo build --release -p loopbuddy-cli
@@ -90,9 +95,94 @@ jobs:
       - name: Prepare release assets
         run: |
           mkdir -p dist
-          find artifacts -type f \( -name "LoopBuddy*" -o -name "loopbuddy*" \) \( -name "*.dmg" -o -name "*.msi" -o -name "*.exe" -o -name "*.deb" -o -name "*.AppImage" \) -exec cp {} dist/ \;
+          # Regular installers + CLI
+          find artifacts -type f \( -name "LoopBuddy*" -o -name "loopbuddy*" \) \( -name "*.dmg" -o -name "*.msi" -o -name "*.exe" -o -name "*.deb" -o -name "*.AppImage" -o -name "loopbuddy-cli*" \) -exec cp {} dist/ \;
+          # Collect updater archives and signatures with platform prefixes to avoid collisions
+          for f in $(find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" -o -name "*.sig" \)); do
+            plat=$(echo "$f" | sed -E 's#^artifacts/loopbuddy-([^/]+)/.*#\1#')
+            base=$(basename "$f")
+            case "$base" in
+              LoopBuddy*) ;;
+              *) continue ;;
+            esac
+            cp "$f" "dist/${plat}-${base}"
+          done
           ls -la dist
-      - uses: softprops/action-gh-release@v2
+      - name: Generate latest.json manifest
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, pathlib, sys
+
+          dist = pathlib.Path("dist")
+          tag = os.environ.get("GITHUB_REF_NAME", "")
+          repo = os.environ.get("GITHUB_REPOSITORY", "Audrey-cn/loopbuddy")
+          version = tag.lstrip("v") or "0.0.0"
+          base = f"https://github.com/{repo}/releases/download/{tag}/"
+          platforms = {}
+
+          def add(platform, archive_name, sig_name):
+              archive = dist / archive_name
+              sig = dist / sig_name
+              if archive.exists() and sig.exists():
+                  platforms[platform] = {
+                      "signature": sig.read_text().strip(),
+                      "url": base + archive.name,
+                  }
+              else:
+                  print(f"WARN: missing updater artifact for {platform}: archive={archive} exists={archive.exists()}, sig={sig} exists={sig.exists()}", file=sys.stderr)
+
+          add("darwin-aarch64", "macos-arm64-LoopBuddy.app.tar.gz", "macos-arm64-LoopBuddy.app.tar.gz.sig")
+          add("darwin-x86_64", "macos-x64-LoopBuddy.app.tar.gz", "macos-x64-LoopBuddy.app.tar.gz.sig")
+
+          # Linux: v2 updater reuses AppImage + .sig; fall back to tar.gz if present
+          linux_tar = sorted(dist.glob("linux-x64-LoopBuddy*.AppImage.tar.gz"))
+          if linux_tar:
+              a = linux_tar[0]
+              add("linux-x86_64", a.name, a.name + ".sig")
+          else:
+              linux_sigs = sorted(dist.glob("linux-x64-LoopBuddy*.AppImage.sig"))
+              if linux_sigs:
+                  sig = linux_sigs[0]
+                  archive_name = sig.name[len("linux-x64-"):-len(".sig")]
+                  add("linux-x86_64", archive_name, sig.name)
+
+          # Windows: v2 updater reuses NSIS setup.exe or MSI + .sig; fall back to zip
+          win_sigs = sorted(dist.glob("windows-x64-LoopBuddy*.sig"))
+          win_pick = None
+          for suffix in ("-setup.exe.sig", ".msi.sig", ".nsis.zip.sig", ".msi.zip.sig"):
+              for sig in win_sigs:
+                  if sig.name.endswith(suffix):
+                      win_pick = sig
+                      break
+              if win_pick:
+                  break
+          if win_pick:
+              sig_name = win_pick.name
+              archive_name = sig_name[len("windows-x64-"):-len(".sig")]
+              add("windows-x86_64", archive_name, sig_name)
+
+          print("dist files:", sorted(p.name for p in dist.iterdir()))
+          if platforms:
+              manifest = {
+                  "version": version,
+                  "notes": "应用内自动更新已就绪：点击面板底部或菜单栏的「检查更新」即可获取此版本。",
+                  "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "platforms": platforms,
+              }
+              (dist / "latest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
+              print("wrote latest.json with platforms:", list(platforms))
+          else:
+              print("No updater platforms collected; skipping latest.json", file=sys.stderr)
+          PY
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: dist/*
+
+      - name: Upload updater manifest
+        if: hashFiles('dist/latest.json') != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/latest.json
+          overwrite_files: true
