@@ -2132,6 +2132,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http-body-util",
+ "minisign-verify",
  "plist",
  "rand 0.8.8",
  "reqwest 0.12.28",
