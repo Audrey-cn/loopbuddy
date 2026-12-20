@@ -54,7 +54,15 @@ jobs:
 
       - name: Build Tauri app
         working-directory: src-tauri
-        run: tauri build ${{ matrix.args }}
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            tauri build --bundles deb,appimage ${{ matrix.args }}
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            tauri build --bundles nsis,msi ${{ matrix.args }}
+          else
+            tauri build --bundles app,dmg ${{ matrix.args }}
+          fi
 
       - name: Build CLI
         run: cargo build --release -p loopbuddy-cli
@@ -66,4 +74,6 @@ jobs:
           path: |
             target/**/release/bundle/**/*
             target/**/release/loopbuddy-cli*
+            target/release/loopbuddy.exe
+            target/release/loopbuddy
           if-no-files-found: ignore
