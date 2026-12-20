@@ -22,3 +22,9 @@ design-demos/
 *.pem
 .env
 .env.*
+
+# Release validation outputs
+/release-stage/
+/artifacts/
+/dist/
+__pycache__/

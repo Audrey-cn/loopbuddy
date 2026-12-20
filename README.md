@@ -20,7 +20,18 @@ LoopBuddy 是一个轻量的 macOS 菜单栏应用（Rust + Axum + Tauri v2）�
 
 ### 从 Release 下载
 
-在 [Releases](../../releases) 页面下载对应平台的安装包（macOS `.app`、Windows `.msi`/`.exe`、Linux `.deb`/`.AppImage`）。
+在 [Releases](../../releases) 页面下载对应平台的桌面安装包（macOS DMG、Windows MSI/EXE、Linux DEB/AppImage）。macOS 最低版本为 12。
+
+新版发行流程将为每种原生架构生成独立的 CLI：
+
+| 平台 | CLI 发行文件（`<version>` 为实际版本号） |
+| --- | --- |
+| macOS Apple Silicon | `loopbuddy-cli-<version>-macos-arm64` |
+| macOS Intel | `loopbuddy-cli-<version>-macos-x64` |
+| Linux x64 | `loopbuddy-cli-<version>-linux-x64` |
+| Windows x64 | `loopbuddy-cli-<version>-windows-x64.exe` |
+
+macOS 和 Linux 下载后需要授予执行权限（`chmod +x <文件名>`），可改名为 `loopbuddy-cli` 后调用。旧版 v0.1.1 的无平台后缀 `loopbuddy-cli` 经复核是 macOS ARM64 二进制，Windows 有单独的 `loopbuddy-cli.exe`。其他平台使用源码构建，直到包含新版 CLI 产物的 Release 发布。
 
 ### 从源码构建
 
@@ -104,7 +115,9 @@ curl http://127.0.0.1:18766/v1/chat/completions \
 
 - 面板右上角显示当前版本号；点击面板底部 **检查更新**（或菜单栏里的 **检查更新**）即可手动检查 GitHub Releases 上的 `latest.json`。
 - 发现新版本后，面板顶部会出现更新卡片，点击 **下载并重启更新** 会自动下载更新包、校验 minisign 签名、替换应用并重启。
-- 所有发布包由 CI 使用仓库 Secrets 中的 `TAURI_SIGNING_PRIVATE_KEY` 签名，公钥内置于 `src-tauri/tauri.conf.json`。私钥仅保存在本地 `~/.config/loopbuddy/updater.key` 和 GitHub Actions Secrets，绝不入库。
+- 更新程序使用 CI 签名的更新包和内置公钥，并验证签名中绑定的版本。私钥由既有 GitHub Actions Secrets 提供，无需提交凭据。
+- 新版发布流程在生成 `latest.json` 前验证四个平台的 CLI 架构、全部签名更新包及其版本，拒绝篡改后的内容，同时生成发行资产的 `SHA256SUMS.txt`。
+- 维护者可手动运行 GitHub Actions 的 Release 工作流，在发布前取得经过验收的四平台测试产物；只有版本标签的推送才会创建正式 Release。
 
 ## 项目结构
 
