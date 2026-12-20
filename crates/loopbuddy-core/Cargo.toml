@@ -2,7 +2,7 @@
 name = "loopbuddy-core"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Core Rust library for bridging local WorkBuddy desktop credentials to a loopback OpenAI-compatible HTTP API."
 
 [dependencies]

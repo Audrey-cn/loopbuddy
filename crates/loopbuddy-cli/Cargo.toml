@@ -2,7 +2,7 @@
 name = "loopbuddy-cli"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Lightweight headless CLI for testing and running loopbuddy."
 
 [dependencies]

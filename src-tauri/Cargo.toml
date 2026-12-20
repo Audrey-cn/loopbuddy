@@ -2,7 +2,7 @@
 name = "loopbuddy"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Minimal macOS menu-bar OpenAI-compatible bridge for local WorkBuddy credentials."
 
 [lib]

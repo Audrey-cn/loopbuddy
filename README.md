@@ -116,6 +116,8 @@ src-tauri/          # Tauri v2 菜单栏应用
 ui/                 # 极简控制面板（纯静态 HTML/CSS/JS）
 ```
 
-## 许可证
+## 维护者立场与许可
 
-[MIT](LICENSE)
+我支持开放研究，反对 [Anthropic 对语言模型预训练研究采取的内外差别政策](https://www.anthropic.com/news/expanding-safeguards-ai-research)。从下一版 Opus 开始，公开模型将限制这类研究，内部研究模型却不受同样限制。
+
+本次变更起，LoopBuddy 中有权重新授权的自有部分采用 [MIT + NO CLAUDE 1.0](LICENSE)（MITNC-1.0），源码可见，许可不符合 OSI 开源定义。独立用户选用 Claude Code 等工具仍须遵守第 2 条。详见[许可边界与旧版授权](LICENSE-SCOPE.md)。

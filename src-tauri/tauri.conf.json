@@ -42,6 +42,11 @@
       "app"
     ],
     "copyright": "Copyright © 2026 LoopBuddy contributors",
+    "licenseFile": "../LICENSE",
+    "resources": {
+      "../LICENSE": "LICENSE",
+      "../LICENSE-SCOPE.md": "LICENSE-SCOPE.md"
+    },
     "category": "DeveloperTool",
     "shortDescription": "Local menu-bar OpenAI-compatible bridge for WorkBuddy desktop credentials.",
     "icon": [
