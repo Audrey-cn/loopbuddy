@@ -4,6 +4,8 @@
 
 LoopBuddy 是一个轻量的 macOS 菜单栏应用（Rust + Axum + Tauri v2），并附带无头命令行工具 `loopbuddy-cli`。它**只读**读取本机 WorkBuddy 桌面端的登录凭证，在本地起一个带 Bearer Key 鉴权的 HTTP 服务，供 Dispatch、Claude Code 或本地脚本直接调用。
 
+[第一次贡献](CONTRIBUTING.md#first-pr) · [可认领任务](https://github.com/Audrey-cn/loopbuddy/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22)　发布附件名称正确，内容却是目录或链接时，检查应该拒绝它。无需登录 WorkBuddy、签名或打包。
+
 ## 特性
 
 - **只在本机回环监听**（`127.0.0.1`），带 DNS 重绑定防护与 `Host`/`Origin` 校验
