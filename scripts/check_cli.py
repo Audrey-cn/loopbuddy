@@ -90,7 +90,8 @@ with tempfile.TemporaryDirectory() as tmp:
         finally:
             stop(process)
         assert path.read_bytes() == baseline
-    assert query("status")["running"] is False
+    offline = query("status")
+    assert offline["running"] is False and offline["server_state"] == "offline", offline["server_state"]
     assert str(path) in run("status")
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))

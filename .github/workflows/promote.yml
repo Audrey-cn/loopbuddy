@@ -19,6 +19,10 @@ jobs:
   publish:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    concurrency: publish-verified
+    defaults:
+      run:
+        shell: bash
     permissions:
       actions: read
       contents: write
@@ -33,7 +37,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          [[ "$SOURCE_RUN" =~ ^[0-9]+$ && "$ACCEPTED" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ && "$ACCEPTED" =~ ^[0-9a-f]{64}$ ]] || exit 1
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" |
             jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '
               .head_repository.full_name == $repo and .head_sha == $sha and
@@ -52,8 +56,14 @@ jobs:
           echo "$ACCEPTED  dist/SHA256SUMS.txt" | sha256sum --check --strict
           (cd dist && sha256sum --check --strict SHA256SUMS.txt)
           version=$(jq -er '.version' src-tauri/tauri.conf.json)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$version" == "$(jq -er '.version' dist/latest.json)" ]]
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]
-          [[ -z "$(git ls-remote origin "refs/tags/v$version")" ]]
-          gh release create "v$version" --target "$GITHUB_SHA" --title "LoopBuddy v$version" \
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$version" == "$(jq -er '.version' dist/latest.json)" ]] || exit 1
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]] || exit 1
+          # Create the ref atomically. A conflicting tag or failed lookup must stop publication.
+          test -s "scripts/release-notes/v$version.txt"
+          (cd dist && diff -u <(cut -c67- SHA256SUMS.txt | LC_ALL=C sort) \
+            <(find . -mindepth 1 ! -name SHA256SUMS.txt -print | cut -c3- | LC_ALL=C sort))
+          tag_sha=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/v$version" -f sha="$GITHUB_SHA" --jq '.object.sha')
+          [[ "$tag_sha" == "$GITHUB_SHA" ]] || exit 1
+          gh release create "v$version" --verify-tag --title "LoopBuddy v$version" \
             --notes-file "scripts/release-notes/v$version.txt" dist/*

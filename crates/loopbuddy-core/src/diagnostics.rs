@@ -62,10 +62,17 @@ pub async fn probe(port: u16) -> Probe {
         }
         serde_json::from_slice(&body).map_err(|_| Probe::Occupied)
     }
+    // A closed IPv4 loopback port can take longer than 1.2s to return
+    // WSAECONNREFUSED on Windows. A timeout alone remains inconclusive.
+    let deadline = if cfg!(windows) {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_millis(1200)
+    };
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(1200))
+        .timeout(deadline)
         .build()
     else {
         return Probe::Unknown;
@@ -240,6 +247,17 @@ impl BridgeManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn a_closed_loopback_port_reports_offline() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let status = probe(port).await;
+        assert!(matches!(status, Probe::Offline), "got {}", status.label());
+    }
+
     #[tokio::test]
     async fn foreign_http_service_is_not_a_live_bridge() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))

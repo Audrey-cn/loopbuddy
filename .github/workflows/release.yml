@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-latest
             platform: macos-arm64
             target: aarch64-apple-darwin
             bundles: app,dmg
@@ -163,7 +163,7 @@ jobs:
             kind: AppImage
             old: LoopBuddy_0.1.2_amd64.AppImage
             sha256: cbf92e978520e7d661b2e9508d780f7f5cb5616c4d3a62ec83d6ac37b1659601
-          - os: macos-15
+          - os: macos-latest
             kind: DMG
             old: LoopBuddy_0.1.2_aarch64.dmg
             sha256: 7aa24ac3a94f3d027743f4deae8218e6acdd08f2d9d6b16928a7d309056d169f
