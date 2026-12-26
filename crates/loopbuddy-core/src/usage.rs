@@ -108,9 +108,7 @@ impl UsageWriter {
             .name("loopbuddy-usage".into())
             .spawn(move || {
                 while rx.recv().is_ok() {
-                    let delta =
-                        std::mem::take(&mut *batch.lock().unwrap_or_else(|e| e.into_inner()));
-                    if delta.requests > 0 && target.record_batch(delta).is_err() {
+                    if target.flush_pending(&batch).is_err() {
                         target.mark_incomplete();
                     }
                 }
@@ -172,23 +170,45 @@ impl ConfigStore {
         }
     }
 
-    fn record_batch(&self, delta: DailyUsage) -> Result<()> {
+    fn usage_lock(&self) -> Result<fs::File> {
         // Lock a stable sidecar: the summary itself is replaced atomically.
         let lock = fs::File::options()
             .create(true)
             .write(true)
             .truncate(false)
             .open(self.dir().join("usage.lock"))?;
-        let start = Instant::now();
+        // Stay within the server's three-second shutdown budget. Poll less
+        // often while another process is syncing a slow filesystem.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut delay = Duration::from_millis(2);
         loop {
             match lock.try_lock() {
-                Ok(()) => break,
-                Err(fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(1) => {
-                    thread::sleep(Duration::from_millis(2))
+                Ok(()) => return Ok(lock),
+                Err(fs::TryLockError::WouldBlock) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(std::io::Error::from(ErrorKind::WouldBlock).into());
+                    }
+                    thread::sleep(delay.min(remaining));
+                    delay = (delay * 2).min(Duration::from_millis(16));
                 }
                 Err(err) => return Err(std::io::Error::from(err).into()),
             }
         }
+    }
+
+    fn flush_pending(&self, pending: &Mutex<DailyUsage>) -> Result<()> {
+        // A wake-up may already have been covered by the previous flush.
+        if pending.lock().unwrap_or_else(|e| e.into_inner()).requests == 0 {
+            return Ok(());
+        }
+        // Collect arrivals during lock contention in the same flush. Never
+        // hold the in-memory mutex while waiting for the file or writing it.
+        let lock = self.usage_lock();
+        let delta = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
+        // A persistent failure marks this whole batch incomplete once, rather
+        // than starting a second lock wait for events queued during shutdown.
+        let _lock = lock?;
         // A batch queued before midnight cannot replace the next day's data.
         if delta.date != Local::now().date_naive().to_string() {
             return Ok(());
@@ -202,7 +222,7 @@ impl ConfigStore {
     fn record(&self, outcome: Outcome, usage: Option<&Value>) -> Result<()> {
         let mut delta = DailyUsage::default();
         delta.add(outcome, usage.and_then(token_count));
-        self.record_batch(delta)
+        self.flush_pending(&Mutex::new(delta))
     }
 }
 
@@ -264,7 +284,8 @@ mod tests {
         lock.lock().unwrap();
         let (writer, drained) = UsageWriter::start(store.clone());
         writer.submit(Outcome::Completed, Some(7));
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        // A busy desktop or CLI can hold the shared lock for over a second.
+        tokio::time::sleep(Duration::from_millis(1250)).await;
         for _ in 0..2048 {
             writer.submit(Outcome::Failed, Some(2));
         }
@@ -290,6 +311,8 @@ mod tests {
         lock.lock().unwrap();
         let (writer, drained) = UsageWriter::start(store.clone());
         writer.submit(Outcome::Completed, Some(10));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        writer.submit(Outcome::Completed, Some(20));
         drop(writer);
         tokio::time::timeout(Duration::from_secs(3), drained)
             .await
