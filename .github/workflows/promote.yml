@@ -1,0 +1,59 @@
+name: Publish verified candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful Release validation run for this exact main commit
+        required: true
+        type: string
+      checksum:
+        description: SHA-256 of the accepted SHA256SUMS.txt
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      SOURCE_RUN: ${{ inputs.run_id }}
+      ACCEPTED: ${{ inputs.checksum }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require successful validation of the same repository and commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ && "$ACCEPTED" =~ ^[0-9a-f]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '
+              .head_repository.full_name == $repo and .head_sha == $sha and
+              .path == ".github/workflows/release.yml" and .event == "workflow_dispatch" and
+              .status == "completed" and .conclusion == "success"'
+      - uses: actions/download-artifact@v4
+        with:
+          name: loopbuddy-verified-release
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: dist
+      - name: Publish the accepted bytes without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$ACCEPTED  dist/SHA256SUMS.txt" | sha256sum --check --strict
+          (cd dist && sha256sum --check --strict SHA256SUMS.txt)
+          version=$(jq -er '.version' src-tauri/tauri.conf.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$version" == "$(jq -er '.version' dist/latest.json)" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]
+          [[ -z "$(git ls-remote origin "refs/tags/v$version")" ]]
+          gh release create "v$version" --target "$GITHUB_SHA" --title "LoopBuddy v$version" \
+            --notes-file "scripts/release-notes/v$version.txt" dist/*

@@ -1,0 +1,1 @@
+macOS（Apple Silicon 和 Intel）、Linux x64 与 Windows x64 各有独立的 CLI 下载。可用 SHA256SUMS.txt 核对下载文件。

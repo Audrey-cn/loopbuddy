@@ -1,0 +1,46 @@
+name: Dispatch compatibility (synthetic)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dispatch: c165de4fb9746b7ad2d7b0bc53ec26dfe197245e
+            local_import: 0
+          - dispatch: 4a6b166938b822ecf51846a5b20292fedd03abf5
+            local_import: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: loopbuddy
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Audrey-cn/agent-dispatch
+          ref: ${{ matrix.dispatch }}
+          path: dispatch
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install only in the pinned Dispatch checkout
+        working-directory: dispatch
+        run: npm ci --ignore-scripts
+      - name: Build the regular LoopBuddy CLI
+        run: cargo build --locked -p loopbuddy-cli --manifest-path loopbuddy/Cargo.toml --target-dir "$RUNNER_TEMP/fixture-target"
+      - name: Exercise both local HTTP servers with an empty home
+        working-directory: dispatch
+        run: |
+          cp ../loopbuddy/scripts/dispatch/pair.ts loopbuddy-test.ts
+          home=$(mktemp -d)
+          env -i PATH="$PATH" HOME="$home" TMPDIR="$home" node --import tsx loopbuddy-test.ts "$RUNNER_TEMP/fixture-target/debug/loopbuddy-cli" "${{ matrix.local_import }}"

@@ -36,6 +36,17 @@ def release_version():
     return version
 
 
+def release_notes(version, repo):
+    """Use the optional plain-text summary for this exact tag, including on dry runs."""
+    tag = f"v{version}"
+    lines = [f"LoopBuddy {tag}"]
+    summary = ROOT / "scripts" / "release-notes" / f"{tag}.txt"
+    if summary.is_file():
+        lines.append(summary.read_text(encoding="utf-8").strip())
+    lines.append(f"https://github.com/{repo}/releases/tag/{tag}")
+    return "\n".join(lines)
+
+
 def platform_files(platform, version):
     """Map published names to exact paths relative to target/<triple>/release."""
     _, _, _, arch = TARGETS[platform]
@@ -203,11 +214,14 @@ def assemble(artifacts, output, version, repo):
         updater_checks.append((platform, entries[updater], arch))
         for name, (sig, original) in signed.items():
             signature_args.extend([str(entries[name]), str(entries[sig]), original])
-        sig, _ = signed[updater]
-        platforms[updater_target] = {
-            "signature": entries[sig].read_text(encoding="utf-8").strip(),
-            "url": f"https://github.com/{repo}/releases/download/v{version}/{updater}",
-        }
+            # tauri-plugin-updater 2.14.1 tries OS-ARCH-BUNDLE before OS-ARCH.
+            # Preserve the four defaults and pair each DEB/MSI with its own signature.
+            bundle = PurePosixPath(files[name]).parent.name
+            target = updater_target if name == updater else f"{updater_target}-{bundle}"
+            platforms[target] = {
+                "signature": entries[sig].read_text(encoding="utf-8").strip(),
+                "url": f"https://github.com/{repo}/releases/download/v{version}/{name}",
+            }
 
     # Authenticity and signed-version checks use the exact library shipped by the updater.
     subprocess.run(
@@ -222,7 +236,7 @@ def assemble(artifacts, output, version, repo):
             check_binary(asset, arch)
     manifest = {
         "version": version,
-        "notes": "See the release notes for this version.",
+        "notes": release_notes(version, repo),
         "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "platforms": platforms,
     }
@@ -232,7 +246,8 @@ def assemble(artifacts, output, version, repo):
     checksums = output / "SHA256SUMS.txt"
     checksums.write_text("".join(f"{checksum(entries[name])}  {name}\n" for name in sorted(entries)), encoding="ascii")
     exact_files(output, {*entries, checksums.name})
-    print(f"PASS four CLI targets, {len(signature_args) // 3} signatures, four updater platforms and {len(entries)} checksums")
+    print(f"PASS four CLI targets, {len(signature_args) // 3} signatures, "
+          f"{len(platforms)} updater entries and {len(entries)} checksums")
 
 
 def main():

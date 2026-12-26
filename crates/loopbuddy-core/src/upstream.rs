@@ -1,5 +1,10 @@
-use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDateTime, Timelike, Utc};
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, ORIGIN, REFERER, USER_AGENT};
+use chrono::{
+    DateTime, Duration as ChronoDuration, FixedOffset, Local, NaiveDateTime, SecondsFormat,
+    TimeZone, Timelike, Utc,
+};
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, ORIGIN, REFERER, USER_AGENT,
+};
 use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,14 +19,15 @@ use crate::auth::{AccountSummary, AuthStore, Credential, now_unix_ms};
 use crate::config::Variant;
 use crate::error::{BridgeError, Result};
 use crate::identity::{CLI_USER_AGENT, ClientIdentity};
-use crate::normalize::{is_channel_gate_error, prepare_chat_body};
+use crate::normalize::prepare_chat_body;
 
 const CN_CHAT_BASE: &str = "https://copilot.tencent.com";
 const CN_BILLING_BASE: &str = "https://www.codebuddy.cn";
 const CN_WEB_BASE: &str = "https://www.workbuddy.cn";
 const GLOBAL_BASE: &str = "https://www.workbuddy.ai";
 
-const CHANNEL_GATE_RETRY_DELAYS_MS: &[u64] = &[400, 1200];
+// Limit ordinary metadata responses including the body, without limiting chat streams.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 const USER_RESOURCE_WINDOW_MS: i64 = 3_185_136_000_000;
 
 /// Normalized model entry returned by `/v1/models` and the UI model picker.
@@ -41,6 +47,12 @@ pub struct ModelInfo {
     pub discount_active: bool,
     pub badges: Vec<ModelBadge>,
     pub is_free: bool,
+    /// Only declared capabilities are reported. Missing capability metadata is unknown.
+    pub supports_tools: Option<bool>,
+    pub supports_vision: Option<bool>,
+    pub supports_reasoning: Option<bool>,
+    /// UTC instant when a promotion may change this model's price or badge.
+    pub next_change_at: Option<String>,
 }
 
 /// Promotion / tier badge attached to a model (e.g. 夜间折扣, 限时免费, 订阅优先).
@@ -63,6 +75,7 @@ struct Promo {
     visible: bool,
     active: bool,
     discounted_rate: Option<f64>,
+    next_change: Option<DateTime<Utc>>,
 }
 
 /// Account credit / quota snapshot returned by WorkBuddy's billing API.
@@ -76,14 +89,24 @@ pub struct CreditsInfo {
     pub reset_time: Option<String>,
     pub unit: String,
     pub packages: Vec<CreditPackage>,
+    /// Informational breakdowns. The upstream balance already accounts for these.
+    pub reserved: Option<f64>,
+    pub bonus: Option<f64>,
+    /// Sum of positive, known credit balances with this exact next expiry.
+    pub next_expiry_at: Option<String>,
+    pub expiring_amount: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CreditPackage {
     pub name: String,
-    pub remaining: f64,
-    pub total: f64,
+    pub remaining: Option<f64>,
+    pub total: Option<f64>,
+    pub unit: String,
+    pub reserved: Option<f64>,
+    pub reset_time: Option<String>,
     pub expires_at: Option<String>,
+    pub expired: bool,
 }
 
 /// Upstream HTTP client wrapping WorkBuddy CN & Global endpoints with single-flight token refresh.
@@ -261,11 +284,10 @@ impl WorkBuddyClient {
     }
 
     /// Sends a normalized chat completion request to WorkBuddy (`POST /v2/chat/completions`),
-    /// automatically handling one 401 token refresh and up to 2 transient channel-gate retries.
+    /// with at most one 401 token refresh. Do not replay rejected requests.
     pub async fn chat_stream(&self, variant: Variant, raw_body: Value) -> Result<Response> {
         let mut cred = self.get_valid_credential(variant).await?;
         let mut refreshed_on_401 = false;
-        let mut gate_attempt = 0usize;
 
         loop {
             let is_global = cred.is_global_region(variant);
@@ -290,15 +312,6 @@ impl WorkBuddyClient {
                 continue;
             }
 
-            if is_channel_gate_error(&err_text) && gate_attempt < CHANNEL_GATE_RETRY_DELAYS_MS.len()
-            {
-                let delay = CHANNEL_GATE_RETRY_DELAYS_MS[gate_attempt];
-                gate_attempt += 1;
-                warn!("WorkBuddy channel-gate hit; retrying in {delay}ms (attempt {gate_attempt})");
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-                continue;
-            }
-
             return Err(BridgeError::Upstream {
                 status: status.as_u16(),
                 message: truncate_msg(&err_text),
@@ -306,8 +319,7 @@ impl WorkBuddyClient {
         }
     }
 
-    /// Fetches the user's available models from `GET <chat_base>/v3/config` (and merges best-effort
-    /// promotion badges from `GET /console/enterprises/personal/models` on CN).
+    /// Fetches the user's available models, promotion schedules and tiers from one snapshot.
     pub async fn fetch_models(&self, variant: Variant) -> Result<Vec<ModelInfo>> {
         let mut cred = self.get_valid_credential(variant).await?;
         let mut refreshed = false;
@@ -326,9 +338,15 @@ impl WorkBuddyClient {
             let mut headers = common_headers(is_global, &user_agent)?;
             apply_auth_headers(&mut headers, &cred)?;
 
-            let resp = self.http.get(&url).headers(headers).send().await?;
+            let resp = self
+                .http
+                .get(&url)
+                .headers(headers)
+                .timeout(METADATA_TIMEOUT)
+                .send()
+                .await?;
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = resp.text().await?;
 
             if status == StatusCode::UNAUTHORIZED && !refreshed && cred.refresh_token.is_some() {
                 refreshed = true;
@@ -347,6 +365,10 @@ impl WorkBuddyClient {
             })?;
         };
 
+        validate_metadata(&config_json)?;
+        if !config_json.get("data").unwrap_or(&config_json)["models"].is_array() {
+            return Err(invalid_metadata("missing model catalogue"));
+        }
         Ok(parse_models_from_v3_config(&config_json))
     }
 
@@ -363,10 +385,8 @@ impl WorkBuddyClient {
                     .as_deref()
                     .is_some_and(|e| !e.trim().is_empty());
 
-            // CN personal accounts on WorkBuddy Desktop 5.x use `/billing/meter/get-user-resource-summary`
-            // on `https://www.workbuddy.cn` (the legacy `/v2/billing/meter/get-user-resource` on
-            // `www.codebuddy.cn` now rejects with HTTP 403 / code 10085). Fall back to the legacy
-            // endpoint if the summary endpoint returns an error.
+            // CN personal accounts use the summary endpoint. An explicit refusal or
+            // malformed response must not trigger a second request to the legacy service.
             if !is_global && !is_cn_enterprise {
                 let url = format!("{CN_WEB_BASE}/billing/meter/get-user-resource-summary");
                 let mut headers = build_billing_headers(&cred)?;
@@ -385,27 +405,27 @@ impl WorkBuddyClient {
                 let identity = ClientIdentity::detect(variant);
                 headers.insert(USER_AGENT, header_val(&identity.chat_user_agent())?);
 
-                let resp = self.http.post(&url).headers(headers).json(&json!({})).send().await?;
+                let resp = self
+                    .http
+                    .post(&url)
+                    .headers(headers)
+                    .json(&json!({}))
+                    .timeout(METADATA_TIMEOUT)
+                    .send()
+                    .await?;
                 let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
+                let text = resp.text().await?;
 
-                if status == StatusCode::UNAUTHORIZED && !refreshed && cred.refresh_token.is_some() {
+                if status == StatusCode::UNAUTHORIZED && !refreshed && cred.refresh_token.is_some()
+                {
                     refreshed = true;
                     cred = self.refresh_credential(variant, &cred).await?;
                     continue;
                 }
 
-                if status.is_success()
-                    && let Ok(parsed) = serde_json::from_str::<Value>(&text)
-                    && let Some(credits) = parse_personal_summary_credits(&parsed)
-                {
-                    return Ok(credits);
-                }
-                warn!(
-                    "CN personal credit summary request failed (status={}): {}; falling back to legacy endpoint",
-                    status,
-                    truncate_msg(&text)
-                );
+                let parsed = billing_response(status, &text)?;
+                return parse_personal_summary_credits(&parsed)
+                    .ok_or_else(|| invalid_metadata("missing billing packages"));
             }
 
             let (url, payload) = if is_cn_enterprise {
@@ -420,7 +440,10 @@ impl WorkBuddyClient {
                     .format("%Y-%m-%d %H:%M:%S")
                     .to_string();
                 (
-                    format!("{}/v2/billing/meter/get-user-resource", billing_base(is_global)),
+                    format!(
+                        "{}/v2/billing/meter/get-user-resource",
+                        billing_base(is_global)
+                    ),
                     json!({
                         "PageNumber": 1,
                         "PageSize": 100,
@@ -433,29 +456,32 @@ impl WorkBuddyClient {
             };
 
             let headers = build_billing_headers(&cred)?;
-            let resp = self.http.post(&url).headers(headers).json(&payload).send().await?;
+            let resp = self
+                .http
+                .post(&url)
+                .headers(headers)
+                .json(&payload)
+                .timeout(METADATA_TIMEOUT)
+                .send()
+                .await?;
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = resp.text().await?;
 
             if status == StatusCode::UNAUTHORIZED && !refreshed && cred.refresh_token.is_some() {
                 refreshed = true;
                 cred = self.refresh_credential(variant, &cred).await?;
                 continue;
             }
-            if !status.is_success() {
-                return Err(BridgeError::Upstream {
-                    status: status.as_u16(),
-                    message: format!("billing request failed: {}", truncate_msg(&text)),
-                });
-            }
-
-            let parsed: Value = serde_json::from_str(&text).map_err(|err| BridgeError::Upstream {
-                status: 502,
-                message: format!("invalid billing JSON: {err}"),
-            })?;
-
+            let parsed = billing_response(status, &text)?;
             return if is_cn_enterprise {
-                Ok(parse_enterprise_credits(&parsed))
+                let result = parse_enterprise_credits(&parsed);
+                if result.unlimited || result.total.is_some() || result.used.is_some() {
+                    Ok(result)
+                } else {
+                    Err(invalid_metadata("missing enterprise billing data"))
+                }
+            } else if legacy_accounts(&parsed).is_none() {
+                Err(invalid_metadata("missing billing accounts"))
             } else {
                 Ok(parse_personal_credits(&parsed))
             };
@@ -598,116 +624,279 @@ fn build_billing_headers(cred: &Credential) -> Result<HeaderMap> {
     Ok(headers)
 }
 
-/// Parses WorkBuddy rate strings such as `"x0.29"`, `"0.50x"` or `"0x"` into a multiplier.
-fn parse_rate_value(val: Option<&Value>) -> Option<f64> {
-    match val? {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => {
-            let cleaned: String = s
-                .trim()
-                .chars()
-                .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
-                .collect();
-            cleaned.parse::<f64>().ok()
-        }
-        _ => None,
+fn invalid_metadata(message: &str) -> BridgeError {
+    BridgeError::Upstream {
+        status: 502,
+        message: message.into(),
     }
 }
 
-fn now_in_tz(tz: &str) -> NaiveDateTime {
-    if tz.eq_ignore_ascii_case("Asia/Shanghai")
-        || tz.eq_ignore_ascii_case("Asia/Chongqing")
-        || tz.eq_ignore_ascii_case("PRC")
-    {
-        (Utc::now() + ChronoDuration::hours(8)).naive_utc()
-    } else {
-        Local::now().naive_local()
+fn validate_metadata(root: &Value) -> Result<()> {
+    for object in [root, &root["data"]] {
+        if object
+            .get("code")
+            .is_some_and(|code| json_f64(Some(code)) != Some(0.0))
+        {
+            return Err(invalid_metadata("upstream rejected metadata request"));
+        }
+    }
+    Ok(())
+}
+
+fn billing_response(status: StatusCode, text: &str) -> Result<Value> {
+    if !status.is_success() {
+        return Err(BridgeError::Upstream {
+            status: status.as_u16(),
+            message: "billing request failed".to_string(),
+        });
+    }
+    let value = serde_json::from_str(text).map_err(|_| invalid_metadata("invalid billing JSON"))?;
+    validate_metadata(&value)?;
+    Ok(value)
+}
+
+/// Accept an unsigned multiplier with at most one x marker. Never strip arbitrary
+/// characters: a tier name or a range containing digits is not a numeric price.
+fn parse_rate_value(val: Option<&Value>) -> Option<f64> {
+    let rate = match val? {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => {
+            let raw = s.trim();
+            let marker = ['x', 'X', '×'];
+            let number = raw
+                .strip_prefix(marker)
+                .or_else(|| raw.strip_suffix(marker))
+                .unwrap_or(raw)
+                .trim();
+            if !number.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+                return None;
+            }
+            number.parse().ok()?
+        }
+        _ => return None,
+    };
+    (rate.is_finite() && rate >= 0.0).then_some(rate)
+}
+
+fn format_instant(instant: DateTime<Utc>) -> String {
+    instant.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+}
+
+fn china_offset() -> FixedOffset {
+    FixedOffset::east_opt(8 * 3600).expect("UTC+8 is a valid offset")
+}
+
+/// Unknown time zones cannot safely be interpreted in the host's local time.
+fn schedule_zone(zone: &str) -> Option<FixedOffset> {
+    let upper = zone.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "ASIA/SHANGHAI" | "ASIA/CHONGQING" | "PRC" => Some(china_offset()),
+        "UTC" | "GMT" | "Z" | "ETC/UTC" => FixedOffset::east_opt(0),
+        zone => {
+            let offset = zone
+                .strip_prefix("UTC")
+                .or_else(|| zone.strip_prefix("GMT"))
+                .unwrap_or(zone);
+            let (sign, digits) = if let Some(digits) = offset.strip_prefix('+') {
+                (1, digits)
+            } else {
+                (-1, offset.strip_prefix('-')?)
+            };
+            let (hours, mins) = match digits.split_once(':') {
+                Some(pair) => pair,
+                None if digits.len() == 4 && digits.is_ascii() => digits.split_at(2),
+                None => (digits, "00"),
+            };
+            if !(1..=2).contains(&hours.len())
+                || mins.len() != 2
+                || !hours
+                    .bytes()
+                    .chain(mins.bytes())
+                    .all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let (h, m) = (hours.parse::<i32>().ok()?, mins.parse::<i32>().ok()?);
+            if h > 14 || m >= 60 || (h == 14 && m != 0) {
+                return None;
+            }
+            FixedOffset::east_opt(sign * (h * 3600 + m * 60))
+        }
+    }
+}
+
+/// Only trust unzoned date-times when their source has a known time zone.
+fn parse_instant(value: &Value, zone: Option<FixedOffset>) -> Option<DateTime<Utc>> {
+    if let Some(raw) = value.as_str() {
+        let text = raw.trim();
+        if let Ok(instant) = DateTime::parse_from_rfc3339(text) {
+            return Some(instant.to_utc());
+        }
+        for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+            if let Ok(local) = NaiveDateTime::parse_from_str(text, format) {
+                return Some(zone?.from_local_datetime(&local).single()?.to_utc());
+            }
+        }
+    }
+    let unix = value
+        .as_i64()
+        .or_else(|| value.as_str()?.trim().parse::<i64>().ok())?;
+    match unix {
+        1_000_000_000..=9_999_999_999 => DateTime::from_timestamp(unix, 0),
+        1_000_000_000_000..=9_999_999_999_999 => DateTime::from_timestamp_millis(unix),
+        _ => None,
     }
 }
 
 fn parse_hhmm(s: &str) -> Option<u32> {
     let (h, m) = s.trim().split_once(':')?;
-    Some(h.trim().parse::<u32>().ok()? * 60 + m.trim().parse::<u32>().ok()?)
+    let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+    if m >= 60 || h > 24 || (h == 24 && m != 0) {
+        return None;
+    }
+    Some(h * 60 + m)
 }
 
-/// Evaluates a promotion `schedule`: returns `(has_date_range, date_ok, window_ok)`.
-fn schedule_status(schedule: Option<&Value>) -> (bool, bool, bool) {
-    let Some(s) = schedule.filter(|v| v.is_object()) else {
-        return (false, true, true);
-    };
-    let now = Utc::now();
-    let has_range = s.get("validFrom").is_some() || s.get("validUntil").is_some();
-    let mut date_ok = true;
-    if let Some(from) = s.get("validFrom").and_then(Value::as_str)
-        && let Ok(dt) = DateTime::parse_from_rfc3339(from)
-        && now < dt.with_timezone(&Utc)
-    {
-        date_ok = false;
-    }
-    if let Some(until) = s.get("validUntil").and_then(Value::as_str)
-        && let Ok(dt) = DateTime::parse_from_rfc3339(until)
-        && now >= dt.with_timezone(&Utc)
-    {
-        date_ok = false;
-    }
-    if let Some(daily) = s.get("daily").and_then(Value::as_array) {
-        let tz = s
-            .get("timezone")
-            .and_then(Value::as_str)
-            .unwrap_or("Asia/Shanghai");
-        let local = now_in_tz(tz);
-        let mins = local.hour() * 60 + local.minute();
-        let inside = daily.iter().any(|w| {
-            let (Some(start), Some(end)) = (
-                w.get("start").and_then(Value::as_str).and_then(parse_hhmm),
-                w.get("end").and_then(Value::as_str).and_then(parse_hhmm),
-            ) else {
-                return false;
-            };
-            if start <= end {
-                mins >= start && mins < end
-            } else {
-                mins >= start || mins < end
-            }
+#[derive(Debug, Default)]
+struct Schedule {
+    in_range: bool,
+    active: bool,
+    next_change: Option<DateTime<Utc>>,
+}
+
+/// Use half-open ranges and one clock value across all promotions in a snapshot.
+/// Invalid dates and unsupported windows must not turn into permanent discounts.
+fn schedule_status(schedule: Option<&Value>, now: DateTime<Utc>) -> Option<Schedule> {
+    let Some(schedule) = schedule else {
+        return Some(Schedule {
+            in_range: true,
+            active: true,
+            next_change: None,
         });
-        if !inside {
-            return (has_range, date_ok, false);
+    };
+    let fields = schedule.as_object()?;
+    if !["validFrom", "validUntil", "daily"]
+        .iter()
+        .any(|key| fields.contains_key(*key))
+    {
+        return None;
+    }
+    let zone = match fields.get("timezone") {
+        Some(tz) => schedule_zone(tz.as_str()?),
+        None => Some(china_offset()),
+    };
+    let mut next_change = None;
+    if let Some(until) = fields.get("validUntil") {
+        let until = parse_instant(until, zone)?;
+        if now >= until {
+            return None;
+        }
+        next_change = Some(until);
+    }
+    if let Some(from) = fields.get("validFrom") {
+        let from = parse_instant(from, zone)?;
+        if next_change.is_some_and(|until| from >= until) {
+            return None;
+        }
+        if now < from {
+            return Some(Schedule {
+                next_change: Some(from),
+                ..Schedule::default()
+            });
         }
     }
-    (has_range, date_ok, true)
+    let mut active = true;
+    if let Some(daily) = fields.get("daily") {
+        let local = now.with_timezone(&zone?);
+        let now_min = local.hour() * 60 + local.minute();
+        let midnight = local.date_naive().and_hms_opt(0, 0, 0)?;
+        let midnight = local
+            .timezone()
+            .from_local_datetime(&midnight)
+            .single()?
+            .to_utc();
+        active = false;
+        for w in daily.as_array()? {
+            let start = parse_hhmm(w.get("start")?.as_str()?)?;
+            let end = parse_hhmm(w.get("end")?.as_str()?)?;
+            if start >= 1440 || start == end {
+                return None;
+            }
+            active |= if start < end {
+                start <= now_min && now_min < end
+            } else {
+                now_min >= start || now_min < end
+            };
+            for minute in [start, end] {
+                let edge = if minute <= now_min {
+                    minute + 1440
+                } else {
+                    minute
+                };
+                let instant =
+                    midnight.checked_add_signed(ChronoDuration::minutes(i64::from(edge)))?;
+                next_change = Some(next_change.map_or(instant, |cur| cur.min(instant)));
+            }
+        }
+    }
+    Some(Schedule {
+        in_range: true,
+        active,
+        next_change,
+    })
+}
+
+/// A missing capability flag differs from an explicit false. Do not infer support
+/// from a model's descriptive text, vendor, price or id.
+fn capability(row: &Value, flags: &[&str], keys: &[&str]) -> Option<bool> {
+    if let Some(flag) = flags
+        .iter()
+        .find_map(|flag| row.get(*flag).and_then(Value::as_bool))
+    {
+        return Some(flag);
+    }
+    let capabilities = row.get("capabilities")?;
+    if let Some(list) = capabilities.as_array() {
+        return list
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|v| keys.contains(&v))
+            .then_some(true);
+    }
+    keys.iter()
+        .find_map(|key| capabilities.get(*key).and_then(Value::as_bool))
 }
 
 /// Indexes `data.modelPromotions` + `data.modelTiers` by model id.
-fn build_promo_index(data: &Value) -> HashMap<String, Vec<Promo>> {
+fn build_promo_index(data: &Value, now: DateTime<Utc>) -> HashMap<String, Vec<Promo>> {
     let mut index: HashMap<String, Vec<Promo>> = HashMap::new();
     for key in ["modelPromotions", "modelTiers"] {
         let Some(items) = data.get(key).and_then(Value::as_array) else {
             continue;
         };
         for item in items {
-            if item.get("enabled").and_then(Value::as_bool) == Some(false) {
+            if item
+                .get("enabled")
+                .is_some_and(|enabled| enabled.as_bool() != Some(true))
+            {
                 continue;
             }
             let Some(ids) = item.get("modelIds").and_then(Value::as_array) else {
                 continue;
             };
             let badge = item.get("badge");
-            let Some(label) = badge
+            let label = badge
                 .and_then(|b| b.get("label"))
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
+                .unwrap_or("");
             let hover = item.get("hover");
             let discount = item.get("discount");
-            let (_has_range, date_ok, window_ok) = schedule_status(item.get("schedule"));
-            let active = date_ok && window_ok;
-            let active_only = badge
-                .and_then(|b| b.get("display"))
-                .and_then(Value::as_str)
-                == Some("activeOnly");
+            let Some(schedule) = schedule_status(item.get("schedule"), now) else {
+                continue;
+            };
+            let active_only =
+                badge.and_then(|b| b.get("display")).and_then(Value::as_str) == Some("activeOnly");
             let promo = Promo {
                 label: label.to_string(),
                 color: badge
@@ -719,8 +908,14 @@ fn build_promo_index(data: &Value) -> HashMap<String, Vec<Promo>> {
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 priority: item.get("priority").and_then(Value::as_i64).unwrap_or(0),
-                visible: if active_only { active } else { date_ok },
-                active,
+                visible: !label.is_empty()
+                    && if active_only {
+                        schedule.active
+                    } else {
+                        schedule.in_range
+                    },
+                active: schedule.active,
+                next_change: schedule.next_change,
                 discounted_rate: parse_rate_value(
                     discount.and_then(|d| d.get("discountedCredits")),
                 ),
@@ -735,8 +930,12 @@ fn build_promo_index(data: &Value) -> HashMap<String, Vec<Promo>> {
 
 /// Parses `/v3/config`, intersecting `agents[name == "cli"].models` with enabled `models[]` entries.
 pub fn parse_models_from_v3_config(root: &Value) -> Vec<ModelInfo> {
+    parse_models_at(root, Utc::now())
+}
+
+fn parse_models_at(root: &Value, now: DateTime<Utc>) -> Vec<ModelInfo> {
     let data = root.get("data").filter(|v| v.is_object()).unwrap_or(root);
-    let promos = build_promo_index(data);
+    let promos = build_promo_index(data, now);
 
     let cli_allowed: Option<HashSet<String>> = data
         .get("agents")
@@ -782,7 +981,6 @@ pub fn parse_models_from_v3_config(root: &Value) -> Vec<ModelInfo> {
         };
 
         if let Some(allowed) = &cli_allowed
-            && !allowed.is_empty()
             && !allowed.contains(id)
         {
             continue;
@@ -849,19 +1047,26 @@ pub fn parse_models_from_v3_config(root: &Value) -> Vec<ModelInfo> {
         let mut badges: Vec<ModelBadge> = Vec::new();
         let mut effective_rate = rate;
         let mut discount_active = false;
+        let next_change_at = model_promos
+            .iter()
+            .filter_map(|p| p.next_change)
+            .min()
+            .map(format_instant);
         for promo in &model_promos {
-            if !promo.visible {
-                continue;
-            }
-            if badges.iter().any(|b| b.label == promo.label) {
-                continue;
-            }
             if promo.active
                 && let Some(discounted) = promo.discounted_rate
                 && !discount_active
+                && rate.is_none_or(|base| discounted < base)
             {
                 effective_rate = Some(discounted);
                 discount_active = true;
+            }
+            if !promo.visible {
+                continue;
+            }
+            if let Some(previous) = badges.iter_mut().find(|b| b.label == promo.label) {
+                previous.active |= promo.active;
+                continue;
             }
             badges.push(ModelBadge {
                 label: promo.label.clone(),
@@ -871,7 +1076,7 @@ pub fn parse_models_from_v3_config(root: &Value) -> Vec<ModelInfo> {
             });
         }
 
-        let is_free = effective_rate.is_some_and(|r| r <= 0.0);
+        let is_free = effective_rate == Some(0.0);
 
         result.push(ModelInfo {
             id: id.to_string(),
@@ -885,109 +1090,293 @@ pub fn parse_models_from_v3_config(root: &Value) -> Vec<ModelInfo> {
             discount_active,
             badges,
             is_free,
+            supports_tools: capability(
+                row,
+                &[
+                    "supportsTools",
+                    "supportsToolCalls",
+                    "supportsFunctionCalling",
+                    "supports_tools",
+                ],
+                &["tools", "tool_calls", "function_calling"],
+            ),
+            supports_vision: capability(row, &["supportsVision", "supports_vision"], &["vision"]),
+            supports_reasoning: capability(
+                row,
+                &["supportsReasoning", "supports_reasoning"],
+                &["reasoning"],
+            ),
+            next_change_at,
         });
     }
 
     result
 }
 
-fn parse_enterprise_credits(root: &Value) -> CreditsInfo {
+fn billing_data(root: &Value) -> &Value {
     let first = root.get("data").unwrap_or(root);
-    let data = first
-        .get("data")
-        .filter(|v| v.is_object())
-        .unwrap_or(first);
-    let limit = json_f64(data.get("limitNum").or_else(|| data.get("limit_num")));
-    let used = json_f64(data.get("credit").or_else(|| data.get("used_num")));
-    let reset_time = data
-        .get("cycleResetTime")
-        .or_else(|| data.get("cycle_reset_time"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    first.get("data").filter(|v| v.is_object()).unwrap_or(first)
+}
 
-    let unlimited = matches!(limit, Some(v) if v < 0.0);
-    let remaining = match (limit, used, unlimited) {
-        (_, _, true) => None,
-        (Some(l), Some(u), false) => Some((l - u).max(0.0)),
-        (Some(l), None, false) => Some(l.max(0.0)),
-        _ => None,
-    };
+fn field<'a>(row: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter()
+        .find_map(|key| row.get(*key).filter(|v| !v.is_null()))
+}
 
+fn text_field<'a>(row: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    field(row, keys)?
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+fn amount(row: &Value, keys: &[&str]) -> Option<f64> {
+    json_f64(field(row, keys)).filter(|v| *v >= 0.0)
+}
+
+fn instant_field(row: &Value, keys: &[&str], zone: Option<FixedOffset>) -> Option<DateTime<Utc>> {
+    parse_instant(field(row, keys)?, zone)
+}
+
+const RESET_FIELDS: &[&str] = &[
+    "CycleResetTime",
+    "cycleResetTime",
+    "cycle_reset_time",
+    "ResetTime",
+];
+const RESERVED_FIELDS: &[&str] = &["CycleFrozenCapacity", "FrozenCapacity"];
+const REMAIN_FIELDS: &[&str] = &[
+    "CycleCapacityRemainPrecise",
+    "CycleRemainCapacity",
+    "Remain",
+    "remain",
+    "Remaining",
+    "Balance",
+];
+
+fn parse_enterprise_credits(root: &Value) -> CreditsInfo {
+    parse_enterprise_at(root, Utc::now())
+}
+
+fn parse_enterprise_at(root: &Value, now: DateTime<Utc>) -> CreditsInfo {
+    let data = billing_data(root);
+    let limit = json_f64(field(data, &["limitNum", "limit_num"]));
+    let used = amount(data, &["credit", "used_num"]);
+    let unlimited = limit.is_some_and(|v| v < 0.0);
+    let total = limit.filter(|v| *v >= 0.0);
     CreditsInfo {
         mode: "enterprise".to_string(),
-        remaining,
-        total: if unlimited { None } else { limit },
+        remaining: total.zip(used).map(|(limit, used)| (limit - used).max(0.0)),
+        total,
         used,
         unlimited,
-        reset_time,
+        reset_time: instant_field(data, RESET_FIELDS, Some(china_offset()))
+            .filter(|date| *date > now)
+            .map(format_instant),
         unit: "credits".to_string(),
         packages: Vec::new(),
+        reserved: amount(data, RESERVED_FIELDS),
+        bonus: None,
+        next_expiry_at: None,
+        expiring_amount: None,
     }
 }
 
-/// Parses `POST https://www.workbuddy.cn/billing/meter/get-user-resource-summary`.
 fn parse_personal_summary_credits(root: &Value) -> Option<CreditsInfo> {
-    let data = root.get("data")?.get("data").filter(|v| v.is_object())
-        .or_else(|| root.get("data").filter(|v| v.is_object()))?;
-    let packages_arr = data.get("Packages").and_then(Value::as_array)?;
-    let sub_code = data
-        .get("SubscriptionPackageCode")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let sub_name = data
-        .get("SubscriptionPackageName")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    parse_summary_at(root, Utc::now())
+}
 
-    let mut total = 0.0_f64;
-    let mut remaining = 0.0_f64;
-    let mut packages = Vec::new();
+fn parse_summary_at(root: &Value, now: DateTime<Utc>) -> Option<CreditsInfo> {
+    let data = billing_data(root);
+    let packages = package_rows(data.get("Packages")?)?;
+    Some(personal_balance(data, packages, Some(china_offset()), now))
+}
 
-    for pkg in packages_arr {
-        let code = pkg
-            .get("PackageCode")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let pkg_total = json_f64(
-            pkg.get("CycleTotalCapacity")
-                .or_else(|| pkg.get("CycleCapacitySizePrecise")),
-        )
-        .unwrap_or(0.0);
-        let pkg_remain = json_f64(
-            pkg.get("CycleRemainCapacity")
-                .or_else(|| pkg.get("CycleCapacityRemainPrecise")),
-        )
-        .unwrap_or(0.0);
+fn package_rows(value: &Value) -> Option<&[Value]> {
+    let rows = value.as_array()?;
+    rows.iter().all(Value::is_object).then_some(rows.as_slice())
+}
 
-        total += pkg_total.max(0.0);
-        remaining += pkg_remain.max(0.0);
+fn legacy_data(root: &Value) -> &Value {
+    root.pointer("/data/Response/Data")
+        .or_else(|| root.pointer("/Response/Data"))
+        .unwrap_or_else(|| billing_data(root))
+}
 
-        let name = if !sub_code.is_empty() && code == sub_code && !sub_name.is_empty() {
-            sub_name.to_string()
+fn legacy_accounts(root: &Value) -> Option<&[Value]> {
+    package_rows(field(legacy_data(root), &["Accounts", "accounts"])?)
+}
+
+fn parse_personal_credits(root: &Value) -> CreditsInfo {
+    let data = legacy_data(root);
+    // International responses without an explicit time zone cannot be interpreted
+    // as Chinese local time. An absolute timestamp is still usable.
+    let zone = text_field(data, &["TimeZone", "timezone"]).and_then(schedule_zone);
+    personal_balance(
+        data,
+        legacy_accounts(root).unwrap_or_default(),
+        zone,
+        Utc::now(),
+    )
+}
+
+fn unit(row: &Value) -> &str {
+    // Earlier responses omitted CapacityUnit for credit packages.
+    match row
+        .get("CapacityUnit")
+        .or_else(|| row.get("Unit"))
+        .or_else(|| row.get("unit"))
+    {
+        None => "credits",
+        Some(value) => match value.as_str().map(str::trim) {
+            Some(raw) if raw.eq_ignore_ascii_case("credits") => "credits",
+            Some(raw) if !raw.is_empty() => raw,
+            _ => "unknown",
+        },
+    }
+}
+
+/// An unknown component makes its own aggregate unknown. An explicit zero is
+/// meaningful, whereas an empty list offers no evidence of a zero balance.
+fn sum_known(mut values: impl Iterator<Item = Option<f64>>) -> Option<f64> {
+    let first = values.next()??;
+    values.try_fold(first, |sum, value| {
+        let next = sum + value?;
+        next.is_finite().then_some(next)
+    })
+}
+
+fn personal_balance(
+    data: &Value,
+    rows: &[Value],
+    zone: Option<FixedOffset>,
+    now: DateTime<Utc>,
+) -> CreditsInfo {
+    let subscription = text_field(data, &["SubscriptionPackageCode"]);
+    let mut packages = Vec::with_capacity(rows.len());
+    let mut next_expiry = None;
+    let mut expiring_amount = None;
+    let mut next_reset = None;
+    for row in rows {
+        let code = text_field(row, &["PackageCode"]).unwrap_or("");
+        let kind = text_field(row, &["Kind"]);
+        let is_reward = kind == Some("benefit");
+        let is_subscription =
+            !is_reward && (subscription == Some(code) || kind == Some("plan_base"));
+        let name = text_field(row, &["PackageName", "packageName", "ResourceName"])
+            .or_else(|| {
+                if is_subscription {
+                    text_field(data, &["SubscriptionPackageName"])
+                } else {
+                    None
+                }
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| friendly_package_name(code));
+        let total = amount(
+            row,
+            &[
+                "CycleCapacitySizePrecise",
+                "CycleTotalCapacity",
+                "Total",
+                "total",
+                "TotalCapacity",
+                "Quota",
+            ],
+        );
+        let remaining = if field(row, REMAIN_FIELDS).is_some() {
+            amount(row, REMAIN_FIELDS)
         } else {
-            friendly_package_name(code)
+            total
+                .zip(amount(row, &["Used", "used"]))
+                .map(|(total, used)| (total - used).max(0.0))
         };
-
+        let cycle_end = instant_field(row, &["CycleEndTime"], zone);
+        let expiry = instant_field(
+            row,
+            &["PackageEndTime", "EndTime", "ExpireTime", "ExpiresAt"],
+            zone,
+        )
+        .or(if is_reward { cycle_end } else { None });
+        let expired = expiry.is_some_and(|date| date <= now);
+        // A subscription's CycleEndTime is inclusive. A gift's package end or
+        // reward cycle end is never a subscription reset.
+        let reset = instant_field(row, RESET_FIELDS, zone)
+            .or_else(|| {
+                cycle_end
+                    .filter(|_| is_subscription)?
+                    .checked_add_signed(ChronoDuration::seconds(1))
+            })
+            .filter(|date| !expired && !is_reward && *date > now);
+        let unit = unit(row);
+        if unit == "credits" && !expired {
+            next_reset = next_reset.into_iter().chain(reset).min();
+            if let (Some(date), Some(balance)) = (expiry, remaining.filter(|v| *v > 0.0)) {
+                if next_expiry.is_none_or(|earliest| date < earliest) {
+                    next_expiry = Some(date);
+                    expiring_amount = Some(balance);
+                } else if next_expiry == Some(date) {
+                    expiring_amount = expiring_amount
+                        .map(|sum| sum + balance)
+                        .filter(|v| v.is_finite());
+                }
+            }
+        }
         packages.push(CreditPackage {
             name,
-            remaining: pkg_remain.max(0.0),
-            total: pkg_total.max(0.0),
-            expires_at: None,
+            remaining,
+            total,
+            unit: unit.to_owned(),
+            reserved: amount(row, RESERVED_FIELDS),
+            reset_time: reset.map(format_instant),
+            expires_at: expiry.map(format_instant),
+            expired,
         });
     }
 
-    let used = (total - remaining).max(0.0);
-    Some(CreditsInfo {
+    let active = packages
+        .iter()
+        .filter(|pkg| !pkg.expired && pkg.unit == "credits");
+    let remaining = sum_known(active.clone().map(|pkg| pkg.remaining));
+    let total = sum_known(active.clone().map(|pkg| pkg.total));
+    let reserved = amount(data, RESERVED_FIELDS).or_else(|| {
+        sum_known(
+            active
+                .filter(|pkg| pkg.reserved.is_some())
+                .map(|pkg| pkg.reserved),
+        )
+    });
+    // CreditGroups is an alternate breakdown of the same packages.
+    let bonus = data
+        .get("CreditGroups")
+        .and_then(Value::as_array)
+        .and_then(|groups| {
+            sum_known(
+                groups
+                    .iter()
+                    .filter(|row| row["Kind"] == "benefit" && unit(row) == "credits")
+                    .map(|row| amount(row, REMAIN_FIELDS)),
+            )
+        });
+    CreditsInfo {
         mode: "personal".to_string(),
-        remaining: Some(remaining),
-        total: Some(total),
-        used: Some(used),
+        remaining,
+        total,
+        used: total
+            .zip(remaining)
+            .map(|(total, remaining)| (total - remaining).max(0.0)),
         unlimited: false,
-        reset_time: None,
+        reset_time: instant_field(data, RESET_FIELDS, zone)
+            .filter(|date| *date > now)
+            .or(next_reset)
+            .map(format_instant),
         unit: "credits".to_string(),
         packages,
-    })
+        reserved,
+        bonus,
+        next_expiry_at: next_expiry.map(format_instant),
+        expiring_amount,
+    }
 }
 
 fn friendly_package_name(code: &str) -> String {
@@ -1019,95 +1408,13 @@ fn friendly_package_name(code: &str) -> String {
     known.unwrap_or(if trimmed.is_empty() { "Package" } else { trimmed }).to_string()
 }
 
-fn parse_personal_credits(root: &Value) -> CreditsInfo {
-    let accounts = root
-        .pointer("/data/Response/Data/Accounts")
-        .or_else(|| root.pointer("/Response/Data/Accounts"))
-        .or_else(|| root.pointer("/data/accounts"))
-        .and_then(Value::as_array);
-
-    let mut total = 0.0_f64;
-    let mut remaining = 0.0_f64;
-    let mut packages = Vec::new();
-    let mut earliest_expiry: Option<String> = None;
-
-    if let Some(list) = accounts {
-        for acc in list {
-            let pkg_total = json_f64(
-                acc.get("Total")
-                    .or_else(|| acc.get("total"))
-                    .or_else(|| acc.get("TotalCapacity"))
-                    .or_else(|| acc.get("Quota")),
-            )
-            .unwrap_or(0.0);
-            let pkg_remain = json_f64(
-                acc.get("Remain")
-                    .or_else(|| acc.get("remain"))
-                    .or_else(|| acc.get("Remaining"))
-                    .or_else(|| acc.get("Balance")),
-            )
-            .or_else(|| {
-                let used = json_f64(acc.get("Used").or_else(|| acc.get("used")))?;
-                Some((pkg_total - used).max(0.0))
-            })
-            .unwrap_or(0.0);
-
-            total += pkg_total.max(0.0);
-            remaining += pkg_remain.max(0.0);
-
-            let name = acc
-                .get("PackageName")
-                .or_else(|| acc.get("packageName"))
-                .or_else(|| acc.get("ResourceName"))
-                .or_else(|| acc.get("PackageCode"))
-                .and_then(Value::as_str)
-                .unwrap_or("Package")
-                .to_string();
-
-            let expires_at = acc
-                .get("PackageEndTime")
-                .or_else(|| acc.get("EndTime"))
-                .or_else(|| acc.get("ExpireTime"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-
-            if let Some(exp) = &expires_at {
-                let should_update = earliest_expiry
-                    .as_ref()
-                    .is_none_or(|cur| exp < cur);
-                if should_update {
-                    earliest_expiry = Some(exp.clone());
-                }
-            }
-
-            packages.push(CreditPackage {
-                name,
-                remaining: pkg_remain.max(0.0),
-                total: pkg_total.max(0.0),
-                expires_at,
-            });
-        }
-    }
-
-    let used = (total - remaining).max(0.0);
-    CreditsInfo {
-        mode: "personal".to_string(),
-        remaining: Some(remaining),
-        total: Some(total),
-        used: Some(used),
-        unlimited: false,
-        reset_time: earliest_expiry,
-        unit: "credits".to_string(),
-        packages,
-    }
-}
-
 fn json_f64(val: Option<&Value>) -> Option<f64> {
-    match val {
-        Some(Value::Number(n)) => n.as_f64(),
-        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+    match val? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
         _ => None,
     }
+    .filter(|v| v.is_finite())
 }
 
 fn truncate_msg(s: &str) -> String {
@@ -1123,6 +1430,237 @@ fn truncate_msg(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(time: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(time).unwrap().to_utc()
+    }
+
+    #[test]
+    fn distinguish_unknown_from_zero() {
+        let parse =
+            |row| parse_personal_summary_credits(&json!({"data":{"Packages":[row]}})).unwrap();
+        let zero = parse(json!({"CycleTotalCapacity":"100","CycleRemainCapacity":"0"}));
+        let missing = parse(json!({"CycleTotalCapacity":"100"}));
+        assert_eq!((zero.remaining, zero.used), (Some(0.0), Some(100.0)));
+        assert_eq!((missing.remaining, missing.used), (None, None));
+        assert_eq!(missing.total, Some(100.0));
+        assert_eq!(missing.packages[0].remaining, None);
+        let invalid = parse(json!({"CycleTotalCapacity":"NaN","CycleRemainCapacity":"inf"}));
+        assert_eq!((invalid.total, invalid.remaining), (None, None));
+        let partial = parse_personal_summary_credits(&json!({"data":{"Packages":[
+            {"CycleTotalCapacity":5,"CycleRemainCapacity":4},{"CycleTotalCapacity":8}
+        ]}}))
+        .unwrap();
+        assert_eq!((partial.remaining, partial.total), (None, Some(13.0)));
+        let empty = parse_personal_summary_credits(&json!({"data":{"Packages":[]}})).unwrap();
+        assert_eq!((empty.total, empty.remaining), (None, None));
+    }
+
+    #[test]
+    fn avoid_adding_unrelated_units() {
+        let view = parse_personal_summary_credits(&json!({"data":{"Packages":[
+            {"CapacityUnit":"credits","CycleTotalCapacity":"100","CycleRemainCapacity":"40"},
+            {"CapacityUnit":"minutes","CycleTotalCapacity":"30","CycleRemainCapacity":"10"}
+        ]}}))
+        .unwrap();
+        assert_eq!((view.remaining, view.total), (Some(40.0), Some(100.0)));
+        assert_eq!(view.packages[1].unit, "minutes");
+        assert_eq!(view.packages[1].remaining, Some(10.0));
+        let unknown = parse_personal_summary_credits(&json!({"data":{"Packages":[
+            {"CapacityUnit":null,"CycleRemainCapacity":10}
+        ]}}))
+        .unwrap();
+        assert_eq!(unknown.remaining, None);
+        assert_eq!(unknown.packages[0].unit, "unknown");
+        assert!(parse_personal_summary_credits(&json!({"Packages":[null]})).is_none());
+    }
+
+    #[test]
+    fn distinguish_reset_from_package_expiry() {
+        let fixture = json!({"data":{"accounts":[
+            {"PackageName":"gift","Total":5,"Remain":0,"EndTime":"2030-01-02T00:00:00Z"},
+            {"PackageName":"plan","Total":100,"Remain":85,"EndTime":"2030-01-30T00:00:00Z"}
+        ]}});
+        let data = legacy_data(&fixture);
+        let view = personal_balance(
+            data,
+            legacy_accounts(&fixture).unwrap(),
+            None,
+            at("2030-01-01T00:00:00Z"),
+        );
+        assert_eq!(view.reset_time, None);
+        assert_eq!(view.next_expiry_at.as_deref(), Some("2030-01-30T00:00:00Z"));
+        assert_eq!(view.expiring_amount, Some(85.0));
+    }
+
+    #[test]
+    fn reward_and_reserved_are_already_included_and_only_future_positive_grants_expire() {
+        let payload = json!({"data": {
+            "SubscriptionPackageCode":"plan",
+            "Packages":[
+                {"PackageCode":"plan","CycleTotalCapacity":100,"CycleRemainCapacity":"35.25",
+                    "CycleFrozenCapacity":"2.5","CycleEndTime":"2030-01-31 23:59:59"},
+                {"Kind":"benefit","CycleTotalCapacity":8,"CycleRemainCapacity":5,
+                    "CycleEndTime":"2030-01-03 08:00:00"},
+                {"CycleTotalCapacity":10,"CycleRemainCapacity":2,"ExpireTime":"2030-01-02T19:00:00-05:00"},
+                {"CycleTotalCapacity":15,"CycleRemainCapacity":7,"PackageEndTime":1893628800000_i64},
+                {"CycleTotalCapacity":20,"CycleRemainCapacity":5,"EndTime":"2030-01-04T00:00:00Z"},
+                {"CycleTotalCapacity":5,"CycleRemainCapacity":0,"EndTime":"2030-01-02T00:00:00Z"},
+                {"CycleTotalCapacity":9,"CycleRemainCapacity":8,"EndTime":"2030-01-01T00:00:00Z"},
+                {"CapacityUnit":"minutes","CycleRemainCapacity":5,"EndTime":"2030-01-02T00:00:00Z"}
+            ],
+            "CreditGroups":[
+                {"Kind":"benefit","CycleRemainCapacity":"5","CapacityUnit":"credits"},
+                {"Kind":"plan_base","CycleRemainCapacity":35.25},
+                {"Kind":"benefit","CycleRemainCapacity":"20","CapacityUnit":"minutes"}
+            ]
+        }});
+        let view = parse_summary_at(&payload, at("2030-01-01T00:00:00Z")).unwrap();
+        assert_eq!(view.remaining, Some(54.25));
+        assert_eq!(view.total, Some(158.0));
+        assert_eq!(view.bonus, Some(5.0));
+        assert_eq!(view.reserved, Some(2.5));
+        assert_eq!(view.reset_time.as_deref(), Some("2030-01-31T16:00:00Z"));
+        assert_eq!(view.next_expiry_at.as_deref(), Some("2030-01-03T00:00:00Z"));
+        assert_eq!(view.expiring_amount, Some(14.0));
+        assert!(view.packages[6].expired);
+        let later = parse_summary_at(&payload, at("2030-01-03T00:00:00Z")).unwrap();
+        assert_eq!(later.expiring_amount, Some(5.0));
+        assert_eq!(later.remaining, Some(40.25));
+    }
+
+    #[test]
+    fn missing_amount_or_bad_date_does_not_generate_a_countdown() {
+        let data = json!({"Packages":[
+            {"CycleTotalCapacity":10,"ExpireTime":"2030-01-02T12:00:00Z"},
+            {"CycleRemainCapacity":5,"ExpireTime":"bad date"},
+            {"CycleRemainCapacity":5,"CycleEndTime":"2030-01-02 14:00:00"}
+        ], "CreditGroups":[{"Kind":"benefit","CycleRemainCapacity":"invalid"}]});
+        let view = parse_summary_at(&data, at("2030-01-01T00:00:00Z")).unwrap();
+        assert_eq!(view.bonus, None);
+        assert_eq!(view.expiring_amount, None);
+        assert_eq!(view.next_expiry_at, None);
+        assert_eq!(view.reset_time, None);
+        assert_eq!(parse_instant(&json!("2030-01-02 12:00:00"), None), None);
+        assert_eq!(
+            parse_instant(&json!("1893628800"), None),
+            Some(at("2030-01-03T00:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn legacy_and_enterprise_balances_require_known_inputs() {
+        let legacy = parse_personal_credits(&json!({"data":{"Response":{"Data":{"Accounts":[
+            {"Total":20,"Used":3},{"Total":10,"Used":1,"Unit":"minutes"}
+        ]}}}}));
+        assert_eq!(legacy.remaining, Some(17.0));
+        let missing = parse_enterprise_credits(&json!({"limitNum":100}));
+        assert_eq!(missing.remaining, None);
+        assert!(parse_enterprise_credits(&json!({"limitNum":-1})).unlimited);
+        let enterprise = parse_enterprise_at(
+            &json!({"data":{"data":{
+                "limit_num":"300","used_num":300,"cycle_reset_time":"2030-01-01 09:30:00"
+            }}}),
+            at("2030-01-01T00:00:00Z"),
+        );
+        assert_eq!(enterprise.remaining, Some(0.0));
+        assert_eq!(
+            enterprise.reset_time.as_deref(),
+            Some("2030-01-01T01:30:00Z")
+        );
+    }
+
+    #[test]
+    fn metadata_rejection_is_an_error_even_when_http_succeeds() {
+        assert!(
+            billing_response(StatusCode::OK, r#"{"code":10085,"data":{"Packages":[]}}"#).is_err()
+        );
+        assert!(billing_response(StatusCode::OK, "bad data").is_err());
+        assert!(billing_response(StatusCode::OK, r#"{"code":0,"data":{"Packages":[]}}"#).is_ok());
+        let error = billing_response(StatusCode::FORBIDDEN, "details").unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+        assert!(!error.to_string().contains("details"));
+    }
+
+    #[test]
+    fn model_capabilities_and_prices_are_only_reported_from_explicit_metadata() {
+        let payload = json!({"models":[
+            {"id":"free-vision-reasoning","credits":"tier 1"},
+            {"id":"model","credits":"0.50×","supportsTools":false,
+             "capabilities":{"vision":true,"reasoning":"not known"}},
+            {"id":"another","capabilities":["tool_calls","reasoning"]}
+        ]});
+        let models = parse_models_from_v3_config(&payload);
+        assert_eq!(models[0].rate, None);
+        assert!(!models[0].is_free);
+        assert_eq!(models[0].supports_vision, None);
+        assert_eq!(models[0].supports_reasoning, None);
+        assert_eq!(models[1].rate, Some(0.5));
+        assert_eq!(models[1].supports_tools, Some(false));
+        assert_eq!(models[1].supports_vision, Some(true));
+        assert_eq!(models[1].supports_reasoning, None);
+        assert_eq!(models[2].supports_tools, Some(true));
+        assert_eq!(models[2].supports_reasoning, Some(true));
+        assert_eq!(models[2].supports_vision, None);
+        for bad in ["-1x", "1-2x", "NaN", "0 x 2", "", "1xx", "0 credits"] {
+            assert_eq!(parse_rate_value(Some(&json!(bad))), None, "{bad}");
+        }
+        assert!(
+            parse_models_from_v3_config(&json!({
+                "models":[{"id":"unavailable"}],"agents":[{"name":"cli","models":[]}]
+            }))
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn preview_crosses_midnight_and_recomputes_at_inclusive_start_exclusive_end() {
+        let payload = json!({"models":[{"id":"model","credits":1}],
+            "modelPromotions":[{"modelIds":["model"],"badge":{"label":"夜间","display":"activeOnly"},
+            "discount":{"discountedCredits":0},
+            "schedule":{"timezone":"Asia/Shanghai","daily":[{"start":"22:00","end":"06:00"}],
+                "validFrom":"2030-01-01T21:00:00+08:00","validUntil":"2030-01-02T23:00:00+08:00"}}]});
+        let model = |now| parse_models_at(&payload, at(now)).remove(0);
+        let before = model("2030-01-01T13:59:59Z");
+        assert_eq!(
+            before.next_change_at.as_deref(),
+            Some("2030-01-01T14:00:00Z")
+        );
+        assert_eq!(before.effective_rate, Some(1.0));
+        assert!(before.badges.is_empty());
+        let start = model("2030-01-01T14:00:00Z");
+        assert_eq!(
+            start.next_change_at.as_deref(),
+            Some("2030-01-01T22:00:00Z")
+        );
+        assert!(start.is_free && start.discount_active);
+        assert!(model("2030-01-02T01:00:00+08:00").is_free);
+        assert_eq!(model("2030-01-02T06:00:00+08:00").effective_rate, Some(1.0));
+        assert_eq!(
+            model("2030-01-02T22:00:00+08:00").next_change_at.as_deref(),
+            Some("2030-01-02T15:00:00Z")
+        );
+        let expired = model("2030-01-02T23:00:00+08:00");
+        assert_eq!(expired.next_change_at, None);
+        assert!(!expired.discount_active);
+    }
+
+    #[test]
+    fn malformed_promotion_cannot_claim_a_discount() {
+        let now = at("2030-01-01T12:00:00Z");
+        for schedule in [
+            json!({"timezone":"Unknown","daily":[{"start":"00:00","end":"24:00"}]}),
+            json!({"validUntil":"invalid"}),
+            json!({"daily":[{"start":"00:00","end":"25:00"}]}),
+            json!({"weekly":true}),
+        ] {
+            assert!(schedule_status(Some(&schedule), now).is_none());
+        }
+        let promo = json!({"timezone":"UTC+08:00","validFrom":"2030-01-01 21:00:00"});
+        let future = schedule_status(Some(&promo), now).unwrap();
+        assert!(!future.active);
+        assert_eq!(future.next_change, Some(at("2030-01-01T13:00:00Z")));
+    }
 
     #[test]
     fn parses_cn_personal_summary_credits_and_friendly_names() {
@@ -1147,7 +1685,8 @@ mod tests {
                 }
             }
         });
-        let parsed = parse_personal_summary_credits(&payload).expect("should parse summary credits");
+        let parsed =
+            parse_personal_summary_credits(&payload).expect("should parse summary credits");
         assert_eq!(parsed.mode, "personal");
         assert!((parsed.total.unwrap() - 7899.0).abs() < 1e-6);
         assert!((parsed.remaining.unwrap() - 6025.07).abs() < 1e-6);
@@ -1191,7 +1730,7 @@ mod tests {
                 ]
             }
         });
-        let models = parse_models_from_v3_config(&payload);
+        let models = parse_models_at(&payload, at("2030-01-01T12:00:00Z"));
         assert_eq!(models.len(), 3);
 
         let glm = &models[0];
@@ -1206,7 +1745,10 @@ mod tests {
 
         let free = &models[1];
         assert!(free.is_free);
-        assert!(free.badges.is_empty(), "expired activeOnly badge must be hidden");
+        assert!(
+            free.badges.is_empty(),
+            "expired activeOnly badge must be hidden"
+        );
 
         let kimi = &models[2];
         assert!((kimi.rate.unwrap() - 1.62).abs() < 1e-9);

@@ -1,19 +1,22 @@
 pub mod auth;
 pub mod config;
 pub mod crypto;
+pub mod diagnostics;
 pub mod error;
 pub mod identity;
+mod local_model;
 pub mod normalize;
 pub mod server;
 pub mod sse;
 pub mod upstream;
+pub mod usage;
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::auth::{AccountSummary, AuthStore};
-use crate::config::{BridgeConfig, ConfigStore, Variant, generate_api_key};
+use crate::config::{BridgeConfig, ConfigStore, Preferences, Variant, generate_api_key};
 use crate::error::Result;
 use crate::server::{AppState, BridgeMetrics, MetricsSnapshot, ServerHandle};
 use crate::upstream::{CreditsInfo, ModelInfo, WorkBuddyClient};
@@ -27,6 +30,8 @@ pub struct BridgeSnapshot {
     pub base_url: String,
     pub api_key: String,
     pub auto_start: bool,
+    pub preferences: Preferences,
+    pub usage: Option<usage::DailyUsage>,
     pub metrics: MetricsSnapshot,
     pub account: Option<AccountSummary>,
     pub account_error: Option<String>,
@@ -51,15 +56,54 @@ impl BridgeManager {
 
     /// Initializes the manager with a custom `ConfigStore` (useful for tests).
     pub fn init_with_store(config_store: ConfigStore) -> Result<Self> {
-        let cfg = config_store.load_or_init()?;
+        Self::init_for_run(config_store, None, None)
+    }
+
+    /// Overrides apply only to this manager, never to the stored configuration.
+    pub fn init_for_run(
+        config_store: ConfigStore,
+        port: Option<u16>,
+        variant: Option<Variant>,
+    ) -> Result<Self> {
+        Self::init_with_upstream(config_store, port, variant, None)
+    }
+
+    /// Serve only this local model endpoint for the lifetime of this manager.
+    pub fn init_for_local_model(
+        store: ConfigStore,
+        port: Option<u16>,
+        model_port: u16,
+    ) -> Result<Self> {
+        Self::init_with_upstream(store, port, None, Some(model_port))
+    }
+
+    fn init_with_upstream(
+        config_store: ConfigStore,
+        port: Option<u16>,
+        variant: Option<Variant>,
+        model_port: Option<u16>,
+    ) -> Result<Self> {
+        let mut cfg = config_store.load_or_init()?;
+        if let Some(port) = port {
+            cfg.port = port;
+        }
+        if let Some(variant) = variant {
+            cfg.variant = variant;
+        }
+        cfg.validate()?;
+        let local_model = model_port
+            .map(|port| local_model::LocalModel::new(port, cfg.port))
+            .transpose()?;
         let config = Arc::new(RwLock::new(cfg));
         let auth_store = AuthStore::new(config_store.clone());
         let client = WorkBuddyClient::new(auth_store)?;
         let metrics = Arc::new(BridgeMetrics::default());
         let state = AppState {
+            local_model,
             config: Arc::clone(&config),
             client: client.clone(),
             metrics: Arc::clone(&metrics),
+            store: config_store.clone(),
         };
         let server = ServerHandle::new(state);
         Ok(Self {
@@ -101,60 +145,76 @@ impl BridgeManager {
         }
     }
 
-    pub async fn set_variant(&self, variant: Variant) -> Result<BridgeConfig> {
-        let updated = {
-            let mut guard = self.config.write().await;
-            guard.variant = variant;
-            guard.clone()
-        };
-        self.config_store.save(&updated)?;
+    pub fn store(&self) -> &ConfigStore {
+        &self.config_store
+    }
+
+    async fn change_config(&self, edit: impl FnOnce(&mut BridgeConfig)) -> Result<BridgeConfig> {
+        let mut guard = self.config.write().await;
+        let mut updated = guard.clone();
+        edit(&mut updated);
+        self.config_store.save_if_current(&guard, &updated)?;
+        *guard = updated.clone();
         Ok(updated)
+    }
+
+    pub async fn set_variant(&self, variant: Variant) -> Result<BridgeConfig> {
+        self.change_config(|cfg| cfg.variant = variant).await
+    }
+
+    pub async fn set_preferences(
+        &self,
+        preferences: Preferences,
+        auto_start: bool,
+    ) -> Result<BridgeConfig> {
+        self.change_config(|cfg| {
+            cfg.preferences = preferences;
+            cfg.auto_start = auto_start;
+        })
+        .await
     }
 
     pub async fn set_port(&self, port: u16) -> Result<BridgeConfig> {
-        let mut candidate = self.config.read().await.clone();
-        candidate.port = port;
-        candidate.validate()?;
-        self.config_store.save(&candidate)?;
-
-        {
-            let mut guard = self.config.write().await;
-            *guard = candidate.clone();
-        }
-
-        if self.server.is_running().await {
-            self.server.restart().await?;
-        }
-        Ok(candidate)
+        self.server.change_port(port).await
     }
 
     pub async fn rotate_api_key(&self) -> Result<BridgeConfig> {
-        let updated = {
-            let mut guard = self.config.write().await;
-            guard.api_key = generate_api_key();
-            guard.clone()
-        };
-        self.config_store.save(&updated)?;
-        Ok(updated)
+        self.change_config(|cfg| cfg.api_key = generate_api_key())
+            .await
     }
 
     pub async fn fetch_models(&self) -> Result<Vec<ModelInfo>> {
+        if self.server.app_state().local_model.is_some() {
+            return Err(error::BridgeError::Config(
+                "WorkBuddy is disabled in local model mode".into(),
+            ));
+        }
         let variant = self.config.read().await.variant;
         self.client.fetch_models(variant).await
     }
 
     pub async fn fetch_credits(&self) -> Result<CreditsInfo> {
+        if self.server.app_state().local_model.is_some() {
+            return Err(error::BridgeError::Config(
+                "WorkBuddy is disabled in local model mode".into(),
+            ));
+        }
         let variant = self.config.read().await.variant;
         self.client.fetch_credits(variant).await
     }
 
     pub async fn snapshot(&self) -> BridgeSnapshot {
         let cfg = self.config.read().await.clone();
-        let running = self.server.is_running().await;
-        let port = self.server.bound_port().await.unwrap_or(cfg.port);
-        let (account, account_error) = match self.client.account_summary(cfg.variant).await {
-            Ok(acc) => (Some(acc), None),
-            Err(err) => (None, Some(err.to_string())),
+        let bound = self.server.bound_port().await;
+        let running = bound.is_some();
+        let port = bound.unwrap_or(cfg.port);
+        let (account, account_error) = if self.server.app_state().local_model.is_some() {
+            (None, None)
+        } else {
+            match self.client.account_summary(cfg.variant).await {
+                Ok(acc) => (Some(acc), None),
+                Err(err) => (None, Some(err.to_string())),
+            }
         };
 
         BridgeSnapshot {
@@ -164,6 +224,8 @@ impl BridgeManager {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             api_key: cfg.api_key,
             auto_start: cfg.auto_start,
+            preferences: cfg.preferences,
+            usage: self.config_store.usage().ok(),
             metrics: self.metrics.snapshot(),
             account,
             account_error,
@@ -197,7 +259,7 @@ mod tests {
         assert!(out.get("reasoning_effort").is_none());
         assert_eq!(out["tool_choice"], json!("read_file"));
         assert_eq!(out["messages"][0]["role"], json!("system"));
-        assert!(!out["messages"][0]["content"].as_str().unwrap().contains("OpenClaw"));
+        assert_eq!(out["messages"][0]["content"], json!("You are OpenClaw."));
         // User message is preserved verbatim
         assert_eq!(out["messages"][1]["content"], json!("Hello OpenClaw"));
     }
@@ -216,8 +278,14 @@ mod tests {
         let res = agg.finish().unwrap();
         assert_eq!(res["id"], json!("cmpl-1"));
         assert_eq!(res["model"], json!("glm-5"));
-        assert_eq!(res["choices"][0]["message"]["content"], json!("Hello world!"));
-        assert_eq!(res["choices"][0]["message"]["reasoning_content"], json!("think "));
+        assert_eq!(
+            res["choices"][0]["message"]["content"],
+            json!("Hello world!")
+        );
+        assert_eq!(
+            res["choices"][0]["message"]["reasoning_content"],
+            json!("think ")
+        );
         assert_eq!(res["choices"][0]["finish_reason"], json!("tool_calls"));
         assert_eq!(
             res["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],

@@ -2094,7 +2094,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "loopbuddy"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "loopbuddy-core",
  "serde",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "loopbuddy-cli"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "clap",
  "loopbuddy-core",
@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "loopbuddy-core"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "axum",

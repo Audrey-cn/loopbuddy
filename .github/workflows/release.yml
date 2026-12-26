@@ -63,6 +63,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 
+      - name: Check panel interactions with simulated IPC
+        run: |
+          node --check ui/app.js
+          node --test scripts/test_panel.cjs
+
+      - name: Test release asset verification
+        run: python -B -m unittest discover -s scripts -p "test_*.py"
+
       - name: Run native tests
         run: cargo test --locked --workspace --all-targets --target "${{ matrix.target }}"
 
@@ -76,10 +84,19 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: tauri build --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}"
+        run: |
+          args=(--target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}")
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # Seal the entire app before both DMG and updater packaging.
+            args+=(--config '{"bundle":{"macOS":{"signingIdentity":"-"}}}')
+          fi
+          tauri build "${args[@]}"
 
       - name: Build native CLI
         run: cargo build --locked --release -p loopbuddy-cli --target "${{ matrix.target }}"
+
+      - name: Verify CLI lifecycle with isolated local configuration
+        run: python -B scripts/check_cli.py target/${{ matrix.target }}/release/loopbuddy-cli
 
       - name: Verify and stage exact native assets
         run: |
@@ -129,9 +146,94 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  upgrade:
+    name: Upgrade (${{ matrix.os }}, ${{ matrix.kind }})
+    needs: assemble
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            kind: DEB
+            old: LoopBuddy_0.1.2_amd64.deb
+            sha256: ed324449822ca7ea7c83d6470982e5b6b34f619ad2b8d1dd6344981cd6689e73
+          - os: ubuntu-24.04
+            kind: AppImage
+            old: LoopBuddy_0.1.2_amd64.AppImage
+            sha256: cbf92e978520e7d661b2e9508d780f7f5cb5616c4d3a62ec83d6ac37b1659601
+          - os: macos-15
+            kind: DMG
+            old: LoopBuddy_0.1.2_aarch64.dmg
+            sha256: 7aa24ac3a94f3d027743f4deae8218e6acdd08f2d9d6b16928a7d309056d169f
+          - os: macos-15-intel
+            kind: DMG
+            old: LoopBuddy_0.1.2_x64.dmg
+            sha256: 0b408638500951d4e114c5f011af30a41fb494b6de25e66d283cda8df9936fd1
+          - os: windows-latest
+            kind: MSI
+            old: LoopBuddy_0.1.2_x64_en-US.msi
+            sha256: 65bf73596aa4e699f1bc6145119b966a49452c2ba2cd494f7487da03bd2d0e1e
+          - os: windows-latest
+            kind: NSIS
+            old: LoopBuddy_0.1.2_x64-setup.exe
+            sha256: 4053483a003673cce2aeb19cf8c5b7211e2155ab2f1b1221039962325d0516ba
+    env:
+      OLD_VERSION: "0.1.2"
+      OLD_ASSET: ${{ matrix.old }}
+      KIND: ${{ matrix.kind }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: loopbuddy-verified-release
+          path: dist
+      - name: Download the published baseline installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "v$OLD_VERSION" --repo "$GITHUB_REPOSITORY" --pattern "$OLD_ASSET" --dir old
+      - name: Check the pinned baseline and every candidate checksum
+        shell: bash
+        env:
+          OLD_SHA256: ${{ matrix.sha256 }}
+        run: python -B -m scripts.upgrade.verify
+
+      - name: Install Linux runtime and virtual display
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth dbus-x11 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 librsvg2-2 libfuse2t64
+      - name: Upgrade Linux package and restart
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          LOOPBUDDY_UPGRADE_RUNNER: ${{ runner.environment }}
+        run: bash scripts/upgrade/linux.sh "$KIND" "$OLD_INSTALLER" "$NEW_INSTALLER" "$OLD_VERSION" "$NEW_VERSION"
+      - name: Upgrade macOS bundle from disk images and restart
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          LOOPBUDDY_UPGRADE_RUNNER: ${{ runner.environment }}
+        run: bash scripts/upgrade/macos.sh "$OLD_INSTALLER" "$NEW_INSTALLER" "$OLD_VERSION" "$NEW_VERSION"
+      - name: Upgrade Windows installation and restart
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          LOOPBUDDY_UPGRADE_RUNNER: ${{ runner.environment }}
+        run: |
+          ./scripts/upgrade/windows.ps1 -Kind $env:KIND -OldInstaller $env:OLD_INSTALLER -NewInstaller $env:NEW_INSTALLER -OldVersion $env:OLD_VERSION -NewVersion $env:NEW_VERSION
+
   publish:
     name: Publish Release
-    needs: assemble
+    needs: [assemble, upgrade]
     # A manual build of a branch or even a tag is for artifact validation only.
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-24.04

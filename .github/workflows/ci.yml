@@ -36,6 +36,15 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check panel interactions with simulated IPC
+        run: |
+          node --check ui/app.js
+          node --test scripts/test_panel.cjs
+
       - name: Test release asset verification
         run: python -B -m unittest discover -s scripts -p "test_*.py"
 
@@ -47,3 +56,6 @@ jobs:
 
       - name: Smoke test CLI version
         run: cargo run --locked --release -p loopbuddy-cli -- --version
+
+      - name: Verify CLI lifecycle with isolated local configuration
+        run: python -B scripts/check_cli.py target/release/loopbuddy-cli

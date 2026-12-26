@@ -1,549 +1,857 @@
 (() => {
+  "use strict";
   const invoke = window.__TAURI__?.core?.invoke;
   const listen = window.__TAURI__?.event?.listen;
-
-  const els = {
-    statusDot: document.getElementById("status-dot"),
-    statusLabel: document.getElementById("status-label"),
-    powerToggle: document.getElementById("power-toggle"),
-    baseUrl: document.getElementById("base-url"),
-    apiKeyDisplay: document.getElementById("api-key-display"),
-    copyUrlBtn: document.getElementById("copy-url-btn"),
-    copyKeyBtn: document.getElementById("copy-key-btn"),
-    toggleKeyBtn: document.getElementById("toggle-key-btn"),
-    rotateKeyBtn: document.getElementById("rotate-key-btn"),
-    varCn: document.getElementById("var-cn"),
-    varGlobal: document.getElementById("var-global"),
-    portInput: document.getElementById("port-input"),
-    applyPortBtn: document.getElementById("apply-port-btn"),
-    refreshBtn: document.getElementById("refresh-btn"),
-    accountLine: document.getElementById("account-line"),
-    quotaRemaining: document.getElementById("quota-remaining"),
-    quotaTotal: document.getElementById("quota-total"),
-    quotaBarFill: document.getElementById("quota-bar-fill"),
-    pkgList: document.getElementById("pkg-list"),
-    reqCount: document.getElementById("req-count"),
-    errCount: document.getElementById("err-count"),
-    modelCount: document.getElementById("model-count"),
-    modelSearch: document.getElementById("model-search"),
-    modelList: document.getElementById("model-list"),
-    toast: document.getElementById("toast"),
-    appVersion: document.getElementById("app-version"),
-    checkUpdateBtn: document.getElementById("check-update-btn"),
-    updateCard: document.getElementById("update-card"),
-    updateTitleText: document.getElementById("update-title-text"),
-    updateNotes: document.getElementById("update-notes"),
-    updateBarWrap: document.getElementById("update-bar-wrap"),
-    updateBarFill: document.getElementById("update-bar-fill"),
-    updateStatus: document.getElementById("update-status"),
-    installUpdateBtn: document.getElementById("install-update-btn"),
-    updateDismissBtn: document.getElementById("update-dismiss-btn"),
+  const $ = (id) => document.getElementById(id);
+  const on = (id, fn) => $(id).addEventListener("click", fn);
+  const setText = (id, value) => {
+    if ($(id).textContent !== String(value)) $(id).textContent = value;
   };
+  const element = (tag, cls, text) => {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = text;
+    return el;
+  };
+  const fmt = (n) => {
+    if (!Number.isFinite(n)) return "—";
+    return n > 0 && n < 0.01 ? "<0.01" : n.toLocaleString("en-US", {maximumFractionDigits: 2});
+  };
+  const clock = (ms) => new Date(ms).toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit", hour12: false});
+  const dateTime = (s) => Number.isFinite(Date.parse(s))
+    ? new Date(s).toLocaleString("zh-CN", {month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false})
+    : "时间未知";
 
-  let currentState = null;
-  let allModels = [];
-  let revealKey = false;
-  let toastTimer = null;
-  let updateInfo = null;
-  let updateBusy = false;
-  let updateDismissed = false;
+  let snap = null;
+  let scope = null;
+  let visible = false;
+  let panelEpoch = 0;
+  let page = "home";
+  let returnTo = null;
+  let scrollTop = 0;
+  let reveal = false;
+  let writing = false;
+  let stateVersion = 0;
+  let toastTimer;
+  let stateTimer;
+  let lastError = "";
+  let reading = false;
+  const maxAge = 60_000;
 
-  const fmtInt = (n) => Number(n).toLocaleString("en-US", { maximumFractionDigits: 0 });
-  const fmt2 = (n) =>
-    Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-
-  function showToast(msg) {
-    els.toast.textContent = msg;
-    els.toast.classList.add("visible");
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => els.toast.classList.remove("visible"), 2000);
+  function toast(message) {
+    setText("toast", message);
+    $("toast").classList.add("visible");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => $("toast").classList.remove("visible"), 3000);
   }
 
-  function maskKey(key) {
-    if (!key) return "--";
-    if (revealKey) return key;
-    if (key.length <= 12) return "••••••••";
-    return `${key.slice(0, 6)}••••••${key.slice(-4)}`;
+  // Bound UI waits even if a native command never replies. Native calls may still
+  // settle later, so each read also checks that it still owns the current view.
+  async function request(command, args, ms = 15000) {
+    let timeout;
+    try {
+      return await Promise.race([
+        invoke(command, args),
+        new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(new Error("timeout")), ms);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
-  async function copyText(text, label) {
+  async function copy(text, label) {
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
-      showToast(`已复制 ${label}`);
-      return;
     } catch {
-      // Fall back to native macOS pbcopy via Tauri command
+      try {
+        await request("copy_to_clipboard", {text});
+      } catch {
+        toast("复制失败，请手动选择并复制");
+        return;
+      }
     }
+    toast(`已复制${label}`);
+  }
+
+  function showKey(show) {
+    reveal = show;
+    const key = snap?.api_key;
+    setText("api-key-display", !key ? "—" : show ? key : `${key.slice(0, 6)}••••••${key.slice(-4)}`);
+    setText("toggle-key-btn", show ? "隐藏" : "显示");
+    $("toggle-key-btn").setAttribute("aria-label", show ? "隐藏密钥" : "显示密钥");
+  }
+
+  function renderUsage() {
+    const u = snap.usage;
+    const known = u?.requests && u.unknown_usage === u.requests ? null : u?.known_tokens;
+    setText("usage-btn", u?.incomplete ? "今日统计不完整 · 查看详情 ›" : u ? `今日 ${fmt(u.requests)} 次 · 已知 ${fmt(known)} tokens ›` : "今日用量不可用 ›");
+    $("usage-btn").setAttribute("aria-label", `${$("usage-btn").textContent} 查看详情`);
+    setText("usage-date", u ? `本机今日对话 · ${u.date}${u.incomplete ? " · 记录不完整，以下仅含已保存的用量" : ""}` : "今日统计暂不可用，请重新检测本机服务。");
+    for (const key of ["requests", "completed", "failed", "cancelled"]) {
+      setText(`usage-${key}`, fmt(u?.[key]));
+    }
+    setText("usage-tokens", fmt(known));
+    setText("usage-unknown", fmt(u?.unknown_usage));
+    setText("last-success", u?.last_success_at
+      ? `本机最近一次成功对话 · ${dateTime(u.last_success_at)}`
+      : "今日暂无成功记录，对话能力尚未验证。");
+    $("last-failure").hidden = !u?.last_error_at;
+    if (u?.last_error_at) setText("last-failure", `本机最近一次失败 · ${dateTime(u.last_error_at)}`);
+    setText("req-count", fmt(snap.metrics?.requests_total));
+    setText("err-count", fmt(snap.metrics?.errors_total));
+  }
+
+  function notice() {
+    const messages = [];
+    if (lastError) messages.push(lastError);
+    if (snap?.startup_error && !snap.running) messages.push("启动失败，请自检并确认端口可用。");
+    if (snap && !snap.account) {
+      const product = snap.variant === "cn" ? "WorkBuddy 国内版" : "WorkBuddy 国际版";
+      messages.push(`请先在 ${product} 登录，再重新检测。`);
+    } else if (snap?.account?.is_expired) {
+      messages.push("登录状态已过期，如刷新失败请重新登录 WorkBuddy。");
+    }
+    setText("notice-text", messages.join(" "));
+    $("notice").hidden = messages.length === 0;
+  }
+
+  function controls() {
+    for (const id of ["power-toggle", "var-cn", "var-global", "save-settings-btn", "apply-port-btn", "rotate-key-btn"]) {
+      $(id).disabled = !snap || writing;
+    }
+    for (const id of ["copy-url-btn", "copy-key-btn", "toggle-key-btn", "dispatch-key-btn", "dispatch-url-btn"]) {
+      $(id).disabled = !snap;
+    }
+    $("refresh-btn").disabled = writing || models.busy;
+    $("refresh-quota-btn").disabled = writing || quota.busy;
+  }
+
+  function renderState(next) {
+    const nextScope = JSON.stringify([
+      next.variant, !!next.account, next.account?.uid, next.account?.enterprise_id, next.account?.nickname,
+    ]);
+    const changed = nextScope !== scope;
+    if (changed || snap?.api_key !== next.api_key) reveal = false;
+    const modeChanged = !snap || next.update_mode !== snap.update_mode;
+    const preferencesChanged = JSON.stringify(next.preferences) !== JSON.stringify(snap?.preferences);
+    snap = next;
+    lastError = "";
+    if (modeChanged && update && !$("update-card").hidden) showUpdate(update);
+    scope = nextScope;
+    if (changed) {
+      favorites = readFavorites();
+      resetResource(quota);
+      resetResource(models);
+      $("pkg-details").open = false;
+    } else if (preferencesChanged) {
+      renderQuota(quota.data);
+    }
+    $("status-dot").classList.toggle("running", next.running);
+    setText("status-label", next.running ? `本机已启动 · ${next.port}` : "本机已停止");
+    $("power-toggle").checked = next.running;
+    setText("base-url", next.base_url);
+    setText("dispatch-url", next.base_url);
+    showKey(reveal);
+    for (const variant of ["cn", "global"]) {
+      $(`var-${variant}`).setAttribute("aria-pressed", String(next.variant === variant));
+    }
+    const account = next.account;
+    const name = account ? account.nickname || account.uid?.slice(0, 8) || "已登录" : "未检测到登录";
+    const region = account?.region?.toUpperCase();
+    setText("account-line", region ? `${name} · ${region}` : name);
+    $("account-line").title = $("account-line").textContent;
+    if (page !== "settings") fillSettings();
+    notice();
+    controls();
+    renderUsage();
+    return changed;
+  }
+
+  // Local state reads never race a write or overwrite a newer snapshot.
+  async function readState() {
+    if (!invoke || writing) return null;
+    const version = ++stateVersion;
+    reading = true;
     try {
-      await invoke("copy_to_clipboard", { text });
-      showToast(`已复制 ${label}`);
+      const next = await request("get_state");
+      return version === stateVersion ? renderState(next) : null;
     } catch {
-      showToast("复制失败，请手动选中复制");
-    }
-  }
-
-  function renderState(snap) {
-    currentState = snap;
-    els.statusDot.classList.toggle("running", Boolean(snap.running));
-    els.statusLabel.textContent = snap.running
-      ? `运行中 · 端口 ${snap.port}`
-      : "已停止 · 打开开关启动";
-    els.powerToggle.checked = Boolean(snap.running);
-    els.baseUrl.textContent = snap.base_url;
-    els.apiKeyDisplay.textContent = maskKey(snap.api_key);
-    els.toggleKeyBtn.textContent = revealKey ? "隐藏" : "显示";
-
-    els.varCn.classList.toggle("active", snap.variant === "cn");
-    els.varGlobal.classList.toggle("active", snap.variant === "global");
-
-    if (document.activeElement !== els.portInput) {
-      els.portInput.value = String(snap.port);
-    }
-
-    els.reqCount.textContent = String(snap.metrics?.requests_total ?? 0);
-    els.errCount.textContent = String(snap.metrics?.errors_total ?? 0);
-
-    if (snap.account) {
-      const shortUid = snap.account.uid ? snap.account.uid.slice(0, 8) : null;
-      const name = snap.account.nickname || shortUid || "已登录";
-      const tag = snap.account.is_expired ? " · Token 已过期（将自动刷新）" : "";
-      els.accountLine.textContent = `${name} · ${snap.account.region.toUpperCase()}${tag}`;
-      els.accountLine.classList.remove("error");
-    } else {
-      els.accountLine.textContent = snap.account_error || "未检测到本机 WorkBuddy 登录凭证";
-      els.accountLine.classList.add("error");
-    }
-  }
-
-  function renderQuota(credits) {
-    if (!credits) return;
-    els.pkgList.innerHTML = "";
-    if (credits.unlimited) {
-      els.quotaRemaining.textContent = "不限量";
-      els.quotaTotal.textContent = "";
-      els.quotaBarFill.style.width = "100%";
-    } else {
-      const rem = credits.remaining;
-      const tot = credits.total;
-      if (typeof rem === "number" && typeof tot === "number" && tot > 0) {
-        els.quotaRemaining.textContent = fmtInt(rem);
-        els.quotaTotal.textContent = `/ ${fmtInt(tot)} ${credits.unit || "credits"}`;
-        const pct = Math.max(0, Math.min(100, (rem / tot) * 100));
-        els.quotaBarFill.style.width = `${pct.toFixed(1)}%`;
-      } else if (typeof rem === "number") {
-        els.quotaRemaining.textContent = fmtInt(rem);
-        els.quotaTotal.textContent = credits.unit || "credits";
-        els.quotaBarFill.style.width = "100%";
-      } else {
-        els.quotaRemaining.textContent = "--";
-        els.quotaTotal.textContent = "";
-        els.quotaBarFill.style.width = "0%";
-      }
-    }
-
-    for (const pkg of credits.packages || []) {
-      const row = document.createElement("div");
-      row.className = "pkg";
-      const name = document.createElement("span");
-      name.textContent = pkg.name;
-      const val = document.createElement("span");
-      val.className = "mono";
-      val.textContent = `${fmt2(pkg.remaining)} / ${fmt2(pkg.total)}`;
-      row.append(name, val);
-      els.pkgList.appendChild(row);
-    }
-  }
-
-  function filteredModels() {
-    const q = (els.modelSearch.value || "").trim().toLowerCase();
-    if (!q) return allModels;
-    return allModels.filter(
-      (m) => m.id.toLowerCase().includes(q) || (m.name || "").toLowerCase().includes(q)
-    );
-  }
-
-  function hexToRgba(hex, alpha) {
-    const m = /^#?([0-9a-f]{6})$/i.exec(hex || "");
-    if (!m) return null;
-    const n = parseInt(m[1], 16);
-    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
-  }
-
-  const fmtRate = (r) => `${Number(r).toFixed(2)}x`;
-
-  function renderModels() {
-    const models = filteredModels();
-    els.modelCount.textContent = String(allModels.length);
-    els.modelList.innerHTML = "";
-
-    if (!models.length) {
-      const li = document.createElement("li");
-      li.className = "model-empty";
-      li.textContent = allModels.length ? "没有匹配的模型" : "暂无可用模型";
-      els.modelList.appendChild(li);
-      return;
-    }
-
-    for (const m of models) {
-      const li = document.createElement("li");
-      li.className = "model-item";
-
-      const tips = [`${m.name || m.id}（${m.id}）`];
-      if (typeof m.rate === "number") {
-        tips.push(
-          m.discount_active && typeof m.effective_rate === "number"
-            ? `倍率 ${fmtRate(m.effective_rate)}（原价 ${fmtRate(m.rate)}，优惠生效中）`
-            : `倍率 ${fmtRate(m.rate)}`
-        );
-      }
-      if (m.description) tips.push(m.description);
-      for (const b of m.badges || []) {
-        if (b.text) tips.push(`${b.label}：${b.text}`);
-      }
-      tips.push("点击复制模型 ID");
-      li.title = tips.join("\n");
-      li.addEventListener("click", () => copyText(m.id, `模型 ID (${m.id})`));
-
-      const name = document.createElement("span");
-      name.className = "model-name";
-      name.textContent = m.name || m.id;
-      li.appendChild(name);
-
-      if (m.badges && m.badges.length) {
-        const box = document.createElement("span");
-        box.className = "model-badges";
-        for (const b of m.badges) {
-          const pill = document.createElement("span");
-          pill.className = b.active ? "model-badge" : "model-badge inactive";
-          pill.textContent = b.label;
-          if (b.color) {
-            pill.style.color = b.color;
-            const soft = hexToRgba(b.color, 0.14);
-            if (soft) pill.style.backgroundColor = soft;
-          }
-          box.appendChild(pill);
-        }
-        li.appendChild(box);
-      }
-
-      const id = document.createElement("span");
-      id.className = "model-id";
-      id.textContent = m.id;
-      li.appendChild(id);
-
-      if (typeof m.effective_rate === "number" || typeof m.rate === "number") {
-        const rate = document.createElement("span");
-        const eff = typeof m.effective_rate === "number" ? m.effective_rate : m.rate;
-        rate.className = m.discount_active ? "model-rate discounted" : "model-rate";
-        rate.textContent = fmtRate(eff);
-        if (m.discount_active && typeof m.rate === "number" && m.rate !== eff) {
-          const was = document.createElement("span");
-          was.className = "was";
-          was.textContent = fmtRate(m.rate);
-          rate.appendChild(was);
-        }
-        li.appendChild(rate);
-      }
-
-      if (m.is_free) {
-        const tag = document.createElement("span");
-        tag.className = "model-tag";
-        tag.textContent = "FREE";
-        li.appendChild(tag);
-      }
-      els.modelList.appendChild(li);
-    }
-  }
-
-  function fmtBytes(n) {
-    if (!Number.isFinite(n) || n <= 0) return "0 B";
-    if (n < 1024) return `${n} B`;
-    if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
-    return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  }
-
-  function renderUpdateCard() {
-    const hasUpdate = Boolean(updateInfo && updateInfo.available);
-    const show = hasUpdate && !updateDismissed && !updateBusy;
-    els.updateCard.hidden = !(hasUpdate && !updateDismissed);
-    els.checkUpdateBtn.classList.toggle("available", hasUpdate);
-    if (!hasUpdate) {
-      els.checkUpdateBtn.textContent = "检查更新";
-      return;
-    }
-    els.checkUpdateBtn.textContent = `有更新 v${updateInfo.version}`;
-    els.updateTitleText.textContent = `发现新版本 v${updateInfo.version}`;
-    els.updateNotes.textContent = updateInfo.notes || `更新到 v${updateInfo.version}，重启后生效。`;
-    if (!updateBusy) {
-      els.updateStatus.textContent = `当前 v${updateInfo.currentVersion}`;
-      els.installUpdateBtn.disabled = false;
-      els.installUpdateBtn.textContent = "下载并重启更新";
-      els.updateDismissBtn.disabled = false;
-      els.updateDismissBtn.hidden = false;
-    }
-    void show;
-  }
-
-  function setUpdateUi(phase, message, pct) {
-    els.updateCard.hidden = false;
-    els.updateDismissBtn.hidden = true;
-    els.installUpdateBtn.disabled = true;
-    els.installUpdateBtn.textContent =
-      phase === "installing" ? "正在安装…" :
-      phase === "restarting" ? "正在重启…" : "下载中…";
-    els.updateStatus.textContent = message || "";
-    if (typeof pct === "number" && Number.isFinite(pct)) {
-      els.updateBarWrap.hidden = false;
-      els.updateBarFill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
-    } else if (phase === "installing" || phase === "restarting") {
-      els.updateBarWrap.hidden = false;
-      els.updateBarFill.style.width = "100%";
-    }
-  }
-
-  async function runCheckUpdate(silent) {
-    if (!invoke) return null;
-    if (!silent) {
-      els.checkUpdateBtn.disabled = true;
-      els.checkUpdateBtn.textContent = "检查中…";
-    }
-    try {
-      const res = await invoke("check_update");
-      updateInfo = res;
-      if (res.currentVersion) {
-        els.appVersion.textContent = `v${res.currentVersion}`;
-      }
-      if (res.available) {
-        if (!silent) updateDismissed = false;
-        renderUpdateCard();
-        if (!silent) showToast(`发现新版本 v${res.version}`);
-      } else {
-        updateDismissed = false;
-        renderUpdateCard();
-        if (!silent) showToast(`已是最新版本 v${res.currentVersion}`);
-      }
-      return res;
-    } catch (err) {
-      if (!silent) {
-        showToast(`检查更新失败：${String(err).replace(/^Error:\s*/, "")}`);
-      }
+      if (version !== stateVersion) return null;
+      scope = null;
+      resetResource(quota);
+      resetResource(models);
+      showKey(false);
+      lastError = "本机状态读取失败，请重新检测。";
+      setText("status-label", "本机状态未知");
+      setText("account-line", "账号状态未知");
+      $("status-dot").classList.remove("running");
+      notice();
+      controls();
       return null;
     } finally {
-      els.checkUpdateBtn.disabled = false;
-      renderUpdateCard();
+      if (version === stateVersion) reading = false;
     }
+  }
+
+  async function change(command, args, success, failure) {
+    if (!snap || writing) return;
+    writing = true;
+    stateVersion++;
+    reading = false;
+    controls();
+    try {
+      const next = await request(command, args, 30000);
+      const changed = renderState(next);
+      toast(success(next));
+      if (changed && visible) refreshResources([quota, models]);
+      return next;
+    } catch (err) {
+      if (String(err).includes("UPDATE_BUSY")) toast("正在更新，请稍后再切换服务");
+      else if (String(err).includes("CONFIG_CHANGED")) toast("配置已由其他进程更新，请重新启动 LoopBuddy");
+      else if (String(err).includes("CONFIG_BUSY")) toast("正在保存其他更改，请稍后重试");
+      else toast(failure);
+      $("power-toggle").checked = snap.running;
+      return null;
+    } finally {
+      writing = false;
+      controls();
+    }
+  }
+
+  function renderQuota(c) {
+    $("pkg-list").replaceChildren();
+    $("pkg-details").hidden = true;
+    $("quota-alert").hidden = true;
+    $("quota-bar").hidden = true;
+    setText("quota-total", "");
+    if (!c) {
+      setText("quota-remaining", "—");
+      return;
+    }
+    const unit = c.unit || "credits";
+    const hasTotal = Number.isFinite(c.total);
+    const hasBalance = Number.isFinite(c.remaining);
+    const preferences = snap.preferences ?? {};
+    const alerts = [];
+    const low = !c.unlimited && unit === "credits" && hasBalance &&
+      preferences.low_credit_threshold > 0 && c.remaining <= preferences.low_credit_threshold;
+    if (low) alerts.push(`余额偏低，剩余 ${fmt(c.remaining)} 积分`);
+    const left = Date.parse(c.next_expiry_at) - Date.now();
+    if (preferences.expiry_days > 0 && left > 0 && left <= preferences.expiry_days * 86_400_000) {
+      const amount = Number.isFinite(c.expiring_amount) ? `${fmt(c.expiring_amount)} 积分` : "套餐";
+      alerts.push(`${amount}将于 ${dateTime(c.next_expiry_at)} 到期`);
+    }
+    setText("quota-remaining", c.unlimited ? "不限量" : fmt(c.remaining));
+    setText("quota-total", c.unlimited ? "" : `${hasTotal ? "/ " + fmt(c.total) + " " : ""}${unit}`);
+    if (!c.unlimited && hasTotal && c.total > 0 && hasBalance) {
+      $("quota-bar").hidden = false;
+      $("quota-bar").classList.toggle("low", low);
+      $("quota-bar-fill").style.width = `${Math.max(0, Math.min(100, 100 * c.remaining / c.total))}%`;
+    }
+    $("quota-alert").hidden = !alerts.length;
+    setText("quota-alert", alerts.join("。"));
+    const details = [];
+    if (c.reset_time) details.push(`${dateTime(c.reset_time)} 重置`);
+    if (Number.isFinite(c.reserved)) details.push(`预留 ${fmt(c.reserved)}`);
+    if (Number.isFinite(c.bonus)) details.push(`赠送 ${fmt(c.bonus)}`);
+    setText("quota-extra", details.join(" · "));
+    $("quota-extra").hidden = !details.length;
+    const packages = c.packages ?? [];
+    $("pkg-details").hidden = !packages.length && !details.length;
+    setText("pkg-count", packages.length || "");
+    for (const pkg of packages) {
+      const row = element("li");
+      const title = element("div", "pkg-title");
+      title.append(element("span", "", pkg.name),
+        element("span", "", `${fmt(pkg.remaining)} / ${fmt(pkg.total)} ${pkg.unit || unit}`));
+      row.append(title);
+      const info = [];
+      if (pkg.expired) info.push("已到期");
+      else if (pkg.expires_at) info.push(`${dateTime(pkg.expires_at)} 到期`);
+      if (pkg.reset_time) info.push(`${dateTime(pkg.reset_time)} 重置`);
+      if (Number.isFinite(pkg.reserved)) info.push(`预留 ${fmt(pkg.reserved)}`);
+      if (info.length) row.append(element("p", "pkg-info", info.join(" · ")));
+      $("pkg-list").append(row);
+    }
+  }
+
+  // Only public model IDs are persisted, independently for CN and Global.
+  let favorites = new Set();
+  const sessionFavorites = new Map();
+  const favoriteKey = () => `loopbuddy.favorites.${snap.variant}`;
+  function readFavorites() {
+    if (sessionFavorites.has(favoriteKey())) return sessionFavorites.get(favoriteKey());
+    try {
+      const stored = JSON.parse(localStorage.getItem(favoriteKey()));
+      return new Set(Array.isArray(stored) ? stored.filter((id) => typeof id === "string") : []);
+    } catch {
+      return new Set();
+    }
+  }
+  const capabilities = {tools: "工具调用", vision: "视觉", reasoning: "推理"};
+  const rate = (m) => m.effective_rate ?? m.rate;
+  const rateLabel = (r) => {
+    if (!Number.isFinite(r)) return "倍率未知";
+    return r > 0 && r < 0.005 ? "<0.005x" : `${r.toFixed(2)}x`;
+  };
+  const contextLabel = (n) => n >= 1000 && n % 1000 === 0 ? `${n / 1000}K` : fmt(n);
+
+  function filteredModels(data) {
+    const query = $("model-search").value.trim().toLowerCase();
+    const filter = $("model-filter").value;
+    const sort = $("model-sort").value;
+    const results = data.filter((m) => {
+      if ($("favorites-btn").getAttribute("aria-pressed") === "true" && !favorites.has(m.id)) return false;
+      if (query && !`${m.name || ""} ${m.id}`.toLowerCase().includes(query)) return false;
+      if (filter === "free") return m.is_free;
+      if (filter === "discount") return m.discount_active;
+      if (filter === "long") return m.max_input_tokens >= 128000;
+      if (filter in capabilities) return m[`supports_${filter}`] === true;
+      return true;
+    });
+    if (sort && sort !== "default") {
+      const score = sort === "context" ? (m) => m.max_input_tokens : rate;
+      results.sort((a, b) => {
+        const x = score(a), y = score(b);
+        if (Number.isFinite(x) !== Number.isFinite(y)) return Number.isFinite(x) ? -1 : 1;
+        return (sort === "asc" ? x - y : y - x) || a.id.localeCompare(b.id);
+      });
+    }
+    return results;
+  }
+
+  function favoriteButton(model) {
+    const btn = element("button", "favorite");
+    btn.type = "button";
+    function paint() {
+      const selected = favorites.has(model.id);
+      btn.textContent = selected ? "★" : "☆";
+      btn.setAttribute("aria-pressed", String(selected));
+      btn.setAttribute("aria-label", `收藏 ${model.id}`);
+      btn.title = selected ? "取消收藏" : "收藏";
+    }
+    paint();
+    btn.addEventListener("click", () => {
+      if (favorites.has(model.id)) favorites.delete(model.id);
+      else favorites.add(model.id);
+      try { localStorage.setItem(favoriteKey(), JSON.stringify([...favorites])); }
+      catch {
+        sessionFavorites.set(favoriteKey(), favorites);
+        toast("本地存储不可用，收藏仅本次有效");
+      }
+      if ($("favorites-btn").getAttribute("aria-pressed") === "true") {
+        renderModels();
+        $("favorites-btn").focus();
+      } else paint();
+    });
+    return btn;
+  }
+
+  function modelRow(m) {
+    const item = element("li", "model-item");
+    const button = element("button", "model-copy");
+    button.type = "button";
+    const title = element("span");
+    title.append(element("span", "model-name", m.name || m.id));
+    const base = m.rate, effective = rate(m);
+    const price = element("span", "model-rate", m.is_free ? "免费" : rateLabel(effective));
+    if (m.discount_active || m.is_free) price.classList.add("positive");
+    if (m.discount_active && Number.isFinite(base) && base !== effective) {
+      price.append(element("s", "", rateLabel(base)));
+    }
+    title.append(price);
+    const meta = element("span", "model-meta");
+    if (m.name && m.name !== m.id) meta.append(element("span", "model-id", m.id));
+    if (m.max_input_tokens) meta.append(element("span", "", `${contextLabel(m.max_input_tokens)} 输入`));
+    if (m.max_output_tokens) meta.append(element("span", "", `${contextLabel(m.max_output_tokens)} 输出`));
+    for (const [key, label] of Object.entries(capabilities)) {
+      if (m[`supports_${key}`] === true) meta.append(element("span", "", label));
+    }
+    const tips = [m.id, m.description];
+    for (const b of m.badges || []) {
+      const pill = element("span", b.active ? "model-badge" : "model-badge inactive",
+        b.active ? b.label : `${b.label} · 未生效`);
+      meta.append(pill);
+      if (b.text) tips.push(`${b.label} · ${b.text}`);
+    }
+    button.title = [...tips.filter(Boolean), "点击复制模型 ID"].join("\n");
+    button.append(title, meta);
+    button.setAttribute("aria-label", `复制模型 ID ${m.id}，${title.textContent}，${meta.textContent}`);
+    button.addEventListener("click", () => copy(m.id, `模型 ID · ${m.id}`));
+    item.append(button, favoriteButton(m));
+    return item;
+  }
+
+  function renderModels() {
+    const data = models.data || [];
+    const results = filteredModels(data);
+    setText("model-count", results.length === data.length ? data.length : `${results.length}/${data.length}`);
+    const empty = data.length ? "没有匹配的模型，请调整筛选条件" : models.error || (models.busy
+      ? "正在读取可用模型…" : !snap?.account ? "登录后可查看模型" : "暂无可用模型");
+    $("model-list").replaceChildren(...(results.length ? results.map(modelRow) : [element("li", "model-empty", empty)]));
+  }
+
+  function renderProviderModels(data) {
+    const select = $("dispatch-model");
+    const previous = select.value;
+    const options = (data || []).map((m) => {
+      const option = element("option", "", m.id);
+      option.value = m.id;
+      return option;
+    });
+    select.replaceChildren(...(options.length ? options : [element("option", "", "暂无可选模型")]));
+    if (options.some((o) => o.value === previous)) select.value = previous;
+    select.disabled = $("dispatch-model-btn").disabled = !options.length;
+  }
+
+  // Quota and models settle independently. A per-resource ticket is needed
+  // even with the same account (two manual requests can finish out of order).
+  const quota = {name: "quota", label: "额度", draw: renderQuota, ticket: 0};
+  const models = {name: "models", label: "模型", ticket: 0, draw(data) {
+    renderModels();
+    renderProviderModels(data);
+  }};
+  function paintStamp(r) {
+    const id = `${r.name}-stamp`;
+    const stale = r.at && Date.now() - r.at >= maxAge;
+    const stamp = r.at ? `${clock(r.at)} 更新` : "";
+    setText(id, r.busy ? "刷新中…" : r.error ? "读取失败，请重试" : stale ? `${stamp} · 待刷新` : stamp);
+    $(id).classList.toggle("warning", !!(r.error || stale));
+  }
+
+  function resetResource(r) {
+    r.ticket++;
+    clearTimeout(r.timer);
+    r.at = 0;
+    r.data = null;
+    r.busy = false;
+    r.error = "";
+    r.boundary = Infinity;
+    r.draw(null);
+    paintStamp(r);
+  }
+
+  function boundaryOf(r, data) {
+    const dates = r === models ? data.map((m) => m.next_change_at)
+      : [data.next_expiry_at, data.reset_time, ...(data.packages || []).flatMap((p) => p.expired ? [] : [p.expires_at, p.reset_time])];
+    const now = Date.now();
+    return dates.reduce((min, date) => {
+      const time = Date.parse(date);
+      return time > now ? Math.min(min, time) : min;
+    }, Infinity);
+  }
+
+  function scheduleBoundary(r) {
+    clearTimeout(r.timer);
+    const wait = r.boundary - Date.now();
+    if (visible && Number.isFinite(wait) && wait <= 2_147_483_647) {
+      r.timer = setTimeout(() => {
+        if (!visible || writing) return;
+        if (Date.now() < r.boundary) return scheduleBoundary(r);
+        resetResource(r);
+        refreshResource(r);
+      }, Math.max(0, wait));
+    }
+  }
+
+  async function refreshResource(r) {
+    const ticket = ++r.ticket;
+    const owner = scope;
+    let redraw = true;
+    const current = () => ticket === r.ticket && owner === scope;
+    clearTimeout(r.timer);
+    r.busy = true;
+    r.error = "";
+    if (!r.data) r.draw(null);
+    paintStamp(r);
+    controls();
+    try {
+      const data = await request(`refresh_${r.name}`, undefined, 45000);
+      if (!current()) return null;
+      r.boundary = boundaryOf(r, data);
+      r.at = Date.now();
+      // Keep keyboard focus and selection when a background read changes nothing.
+      redraw = r !== models || !r.data?.length || JSON.stringify(data) !== JSON.stringify(r.data);
+      r.data = data;
+      scheduleBoundary(r);
+      return true;
+    } catch {
+      if (!current()) return null;
+      r.at = 0;
+      r.boundary = Infinity;
+      r.data = null;
+      r.error = `${r.label}读取失败，请检查登录和网络后重试`;
+      return false;
+    } finally {
+      if (current()) {
+        r.busy = false;
+        if (redraw) r.draw(r.data);
+        paintStamp(r);
+        controls();
+      }
+    }
+  }
+
+  async function refreshResources(resources, manual = false) {
+    if (!snap?.account || !visible) return;
+    const status = await Promise.all(resources.map(refreshResource));
+    if (!manual || status.includes(null) || !visible) return;
+    const failed = resources.filter((_, i) => !status[i]);
+    if (failed.length) toast(`${failed.map((r) => r.label).join("、")}刷新失败，请检查登录和网络`);
+    else toast(`已刷新${resources.map((r) => r.label).join("与")}`);
+  }
+
+  async function refresh(manual = false, resources = [quota, models]) {
+    const changed = await readState();
+    if (changed === null || !visible) return;
+    if (changed) resources = [quota, models];
+    const due = resources.filter((r) => {
+      if (Date.now() >= r.boundary) resetResource(r);
+      else scheduleBoundary(r);
+      return manual || (!r.busy && Date.now() - r.at >= maxAge);
+    });
+    if (due.length) await refreshResources(due, manual);
+  }
+
+  // Failed reads wait for an explicit retry or the next open. Successful
+  // snapshots refresh independently, including while the panel stays open.
+  async function poll() {
+    if (!visible) return;
+    const changed = reading ? null : await readState();
+    if (!visible) return;
+    if (changed) refreshResources([quota, models]);
+    for (const r of [quota, models]) {
+      if (changed === false && snap?.account && !writing && !r.busy && r.at) {
+        if (r.boundary <= Date.now()) {
+          resetResource(r);
+          refreshResource(r);
+        } else if (Date.now() - r.at >= maxAge) refreshResource(r);
+      }
+      paintStamp(r);
+    }
+    clearTimeout(stateTimer);
+    stateTimer = setTimeout(poll, 10000);
+  }
+
+  const pages = {settings: "设置", doctor: "本机自检", dispatch: "接入 Dispatch", usage: "用量详情"};
+  function openPage(id) {
+    const home = id === "home";
+    if (!home && page === "home") {
+      returnTo = document.activeElement;
+      scrollTop = $("body").scrollTop;
+    }
+    page = id;
+    showKey(false);
+    confirmRotation(false);
+    $("home").hidden = !home;
+    $("subpage").hidden = home;
+    for (const key of Object.keys(pages)) $(key).hidden = key !== id;
+    if (home) {
+      $("body").scrollTop = scrollTop;
+      returnTo?.focus();
+    } else {
+      setText("page-title", pages[id]);
+      $("body").scrollTop = 0;
+      $("back-btn").focus();
+    }
+    if (id === "settings") fillSettings();
+    if (id === "doctor") runDoctor();
+  }
+
+  let diagnosis = 0;
+  async function runDoctor() {
+    if (!invoke) return;
+    const id = ++diagnosis;
+    $("check-btn").disabled = true;
+    $("checks").replaceChildren();
+    setText("doctor-status", "正在检查本机状态…");
+    try {
+      const result = await request("doctor");
+      if (id !== diagnosis) return;
+      const labels = {ok: "正常", warn: "提示", error: "异常", unknown: "待验证"};
+      for (const check of result.checks) {
+        const row = element("li");
+        const color = check.status === "ok" ? "positive" : check.status === "error" ? "danger" : "warning";
+        row.append(element("strong", color, `${check.label} · ${labels[check.status] || labels.unknown}`));
+        if (check.detail) row.append(element("p", "", check.detail));
+        if (check.action) row.append(element("p", "action", check.action));
+        $("checks").append(row);
+      }
+      setText("doctor-status", result.ok ? "本机检查完成，实际对话结果可在今日用量中查看。" : "请按提示处理后重新自检。");
+    } catch {
+      if (id === diagnosis) setText("doctor-status", "自检未完成，请重试或重启 LoopBuddy。");
+    } finally {
+      if (id === diagnosis) $("check-btn").disabled = false;
+    }
+  }
+
+  function fillSettings() {
+    if (!snap) return;
+    $("port-input").value = String(snap.port);
+    $("auto-start").checked = snap.auto_start;
+    $("tray-quota").checked = !!snap.preferences?.tray_quota;
+    $("expiry-days").value = String(snap.preferences?.expiry_days ?? 3);
+    $("low-threshold").value = String(snap.preferences?.low_credit_threshold ?? 100);
+  }
+
+  function integer(id, min, max) {
+    const raw = $(id).value.trim();
+    const n = Number(raw);
+    return raw && Number.isInteger(n) && n >= min && n <= max ? n : null;
+  }
+
+  function saveSettings() {
+    const threshold = integer("low-threshold", 0, 4294967295);
+    const days = integer("expiry-days", 0, 65535);
+    if (threshold === null || days === null) {
+      toast("请填写有效的非负整数");
+      $(threshold === null ? "low-threshold" : "expiry-days").focus();
+      return;
+    }
+    const preferences = {
+      ...snap.preferences,
+      tray_quota: $("tray-quota").checked,
+      low_credit_threshold: threshold,
+      expiry_days: days,
+    };
+    return change("set_preferences", {preferences, autoStart: $("auto-start").checked},
+      () => "偏好已保存", "偏好未保存，请检查设置后重试");
+  }
+
+  function confirmRotation(ready) {
+    $("cancel-rotate-btn").hidden = !ready;
+    setText("rotate-key-btn", ready ? "确认轮换，原密钥将失效" : "轮换密钥");
+  }
+
+  on("settings-btn", () => openPage(page === "settings" ? "home" : "settings"));
+  on("usage-btn", () => openPage(page === "usage" ? "home" : "usage"));
+  on("doctor-btn", () => openPage("doctor"));
+  on("dispatch-btn", () => openPage("dispatch"));
+  on("back-btn", () => openPage("home"));
+  on("check-btn", runDoctor);
+  on("save-settings-btn", saveSettings);
+  on("cancel-rotate-btn", () => confirmRotation(false));
+  on("rotate-key-btn", async () => {
+    if ($("cancel-rotate-btn").hidden) return confirmRotation(true);
+    confirmRotation(false);
+    await change("rotate_api_key", {}, () => "密钥已轮换，请更新客户端配置", "密钥轮换失败，请重新检测");
+  });
+  on("apply-port-btn", async () => {
+    const port = integer("port-input", 1024, 65535);
+    if (port === null) return toast("端口需在 1024–65535 之间");
+    await change("set_port", {port}, (s) => `端口已更改为 ${s.port}`, "端口更改失败，请确认目标端口未被占用");
+    $("port-input").value = String(snap.port);
+  });
+  $("port-input").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") $("apply-port-btn").click();
+  });
+  $("power-toggle").addEventListener("change", () => {
+    change("toggle_server", {enabled: $("power-toggle").checked},
+      (s) => s.running ? `本机服务已启动 · ${s.port}` : "本机服务已停止", "切换失败，请运行本机自检");
+  });
+  for (const variant of ["cn", "global"]) {
+    on(`var-${variant}`, () => {
+      if (variant === snap?.variant) return;
+      return change("set_variant", {variant}, () => variant === "cn" ? "已切换至国内版" : "已切换至国际版",
+        "版本切换失败，请重新检测");
+    });
+  }
+  on("retry-btn", () => refresh(true));
+  on("refresh-btn", () => refresh(true));
+  on("refresh-quota-btn", () => refresh(true, [quota]));
+  on("toggle-key-btn", () => showKey(!reveal));
+  for (const id of ["copy-url-btn", "dispatch-url-btn"]) on(id, () => copy(snap?.base_url, "API 地址"));
+  for (const id of ["copy-key-btn", "dispatch-key-btn"]) on(id, () => copy(snap?.api_key, "API 密钥"));
+  on("dispatch-model-btn", () => copy($("dispatch-model").value, "模型 ID"));
+  $("model-search").addEventListener("input", renderModels);
+  $("model-filter").addEventListener("change", renderModels);
+  $("model-sort").addEventListener("change", renderModels);
+  on("favorites-btn", () => {
+    const selected = $("favorites-btn").getAttribute("aria-pressed") !== "true";
+    $("favorites-btn").setAttribute("aria-pressed", String(selected));
+    setText("favorites-btn", selected ? "★" : "☆");
+    renderModels();
+  });
+
+  // Confirm the version the user actually saw, including during a recheck.
+  let update = null;
+  let confirming = false;
+  let installing = false;
+  let checkVersion = 0;
+  let checkedAtLaunch = false;
+
+  function showUpdate(info, message) {
+    if (installing) return;
+    update = info?.available ? info : null;
+    confirming = false;
+    $("update-card").hidden = !update;
+    $("check-update-btn").classList.toggle("available", !!update);
+    $("check-update-btn").disabled = false;
+    setText("check-update-btn", update ? `有更新 v${update.version}` : "检查更新");
+    if (info?.currentVersion) setText("app-version", `v${info.currentVersion}`);
+    if (!update) return;
+    const manual = update.manual || snap?.update_mode === "manual";
+    $("update-dismiss-btn").hidden = false;
+    $("cancel-update-btn").hidden = true;
+    $("install-update-btn").disabled = !snap;
+    $("update-bar-wrap").hidden = true;
+    setText("update-title-text", `发现新版本 v${update.version}`);
+    setText("update-notes", update.notes || "");
+    setText("install-update-btn", manual ? "打开下载页" : "下载并重启更新");
+    setText("update-status", message || (manual ? "当前安装方式需手动更新。" : `当前 v${update.currentVersion}`));
+  }
+
+  async function checkUpdate(silent = false, message = "") {
+    if (!invoke || installing) return;
+    const id = ++checkVersion;
+    if (!silent) {
+      $("check-update-btn").disabled = true;
+      setText("check-update-btn", "检查中…");
+      $("body").scrollTop = 0;
+    }
+    try {
+      const result = await request("check_update", undefined, 30000);
+      if (id !== checkVersion) return;
+      showUpdate(result, message);
+      if (!result.available && !silent) toast("已是最新版本");
+    } catch {
+      if (id !== checkVersion) return;
+      showUpdate(update);
+      if (!silent) toast("检查更新失败，请检查网络后重试");
+    }
+  }
+
+  function progress(p) {
+    const total = Number(p.contentLength);
+    const pct = total > 0 ? Math.min(100, Math.max(0, Math.round(100 * p.downloaded / total))) : null;
+    const ready = p.phase === "installing" || p.phase === "restarting";
+    $("update-bar-wrap").hidden = !ready && pct === null;
+    $("update-bar-fill").style.width = `${ready ? 100 : pct ?? 0}%`;
+    const size = `${(Number(p.downloaded || 0) / 1048576).toFixed(1)} MB`;
+    setText("update-status", p.message || `已下载 ${size}${pct === null ? "" : " · " + pct + "%"}`);
+    setText("install-update-btn", ready ? "正在安装并重启…" : "正在下载…");
   }
 
   async function installUpdate() {
-    if (!invoke || updateBusy || !updateInfo?.available) return;
-    updateBusy = true;
-    updateDismissed = false;
-    updateInfo = { ...updateInfo, available: true };
-    setUpdateUi("downloading", `正在下载 v${updateInfo.version}…`, 0);
-    try {
-      await invoke("install_update_and_restart");
-    } catch (err) {
-      updateBusy = false;
-      renderUpdateCard();
-      showToast(`更新失败：${String(err).replace(/^Error:\s*/, "")}`);
-    }
-  }
-
-  async function refreshState() {
-    if (!invoke) return;
-    const snap = await invoke("get_state");
-    renderState(snap);
-  }
-
-  async function refreshUpstream() {
-    if (!invoke) return;
-    els.refreshBtn.disabled = true;
-    els.refreshBtn.textContent = "刷新中…";
-    try {
-      const [quotaRes, modelsRes] = await Promise.allSettled([
-        invoke("refresh_quota"),
-        invoke("refresh_models"),
-      ]);
-      if (quotaRes.status === "fulfilled") {
-        renderQuota(quotaRes.value);
-      } else {
-        els.quotaRemaining.textContent = "不可用";
-        els.quotaTotal.textContent = "";
-        els.quotaBarFill.style.width = "0%";
-      }
-      if (modelsRes.status === "fulfilled") {
-        allModels = modelsRes.value;
-        renderModels();
-      } else {
-        allModels = [];
-        els.modelList.innerHTML = `<li class="model-empty">模型拉取失败：${String(modelsRes.reason)}</li>`;
-        els.modelCount.textContent = "0";
-      }
-    } finally {
-      els.refreshBtn.disabled = false;
-      els.refreshBtn.textContent = "刷新";
-    }
-  }
-
-  els.powerToggle.addEventListener("change", async () => {
-    if (!invoke) return;
-    const next = els.powerToggle.checked;
-    try {
-      const snap = await invoke("toggle_server", { enabled: next });
-      renderState(snap);
-      showToast(snap.running ? `已启动（${snap.base_url}）` : "代理服务已停止");
-    } catch (err) {
-      els.powerToggle.checked = !next;
-      showToast(`切换失败：${err}`);
-    }
-  });
-
-  els.copyUrlBtn.addEventListener("click", () => {
-    if (currentState) copyText(currentState.base_url, "API 地址");
-  });
-
-  els.copyKeyBtn.addEventListener("click", () => {
-    if (currentState) copyText(currentState.api_key, "API 密钥");
-  });
-
-  els.toggleKeyBtn.addEventListener("click", () => {
-    revealKey = !revealKey;
-    if (currentState) renderState(currentState);
-  });
-
-  els.rotateKeyBtn.addEventListener("click", async () => {
-    if (!invoke) return;
-    try {
-      const snap = await invoke("rotate_api_key");
-      renderState(snap);
-      showToast("已轮换本地 API 密钥");
-    } catch (err) {
-      showToast(`轮换失败：${err}`);
-    }
-  });
-
-  for (const btn of [els.varCn, els.varGlobal]) {
-    btn.addEventListener("click", async () => {
-      if (!invoke) return;
-      const variant = btn.dataset.variant;
-      if (currentState && currentState.variant === variant) return;
-      try {
-        const snap = await invoke("set_variant", { variant });
-        renderState(snap);
-        showToast(`已切换至${variant === "cn" ? "国内版" : "国际版"}`);
-        await refreshUpstream();
-      } catch (err) {
-        showToast(`切换失败：${err}`);
-      }
-    });
-  }
-
-  els.applyPortBtn.addEventListener("click", async () => {
-    if (!invoke) return;
-    const port = Number(els.portInput.value);
-    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-      showToast("端口需在 1024–65535 之间");
+    if (!invoke || installing || !update) return;
+    if (update.manual || snap?.update_mode === "manual") {
+      try { await request("open_releases"); }
+      catch { toast("打开下载页失败，请从 LoopBuddy 的 GitHub Releases 下载"); }
       return;
     }
+    if (!confirming) {
+      confirming = true;
+      $("cancel-update-btn").hidden = false;
+      setText("update-status", "更新会重启本机服务。请先等待当前对话结束。");
+      setText("install-update-btn", `确认更新至 v${update.version}`);
+      return;
+    }
+    installing = true;
+    checkVersion++;
+    $("cancel-update-btn").hidden = true;
+    $("update-dismiss-btn").hidden = true;
+    $("check-update-btn").disabled = true;
+    $("install-update-btn").disabled = true;
+    progress({phase: "started", message: "正在检查版本…"});
     try {
-      const snap = await invoke("set_port", { port });
-      renderState(snap);
-      els.portInput.value = String(snap.port);
-      showToast(`已切换端口至 ${snap.port}`);
+      // Restart terminates this webview. Never retry or time out an in-flight installation.
+      await invoke("install_update_and_restart", {expectedVersion: update.version});
     } catch (err) {
-      showToast(`修改端口失败：${err}`);
+      installing = false;
+      if (String(err).includes("UPDATE_CHANGED")) {
+        showUpdate(null);
+        await checkUpdate(false, "可用版本已变化，请核对更新说明后重新确认。");
+      } else if (String(err).includes("UPDATE_RESTORE_FAILED")) {
+        await readState();
+        showUpdate(update, "更新失败且本机服务未能恢复。请运行自检，检查端口后重新启动服务。");
+      } else if (String(err).includes("UPDATE_MANUAL")) {
+        showUpdate({...update, manual: true}, "更新包与当前安装方式不同，请前往发布页手动下载。");
+      } else {
+        showUpdate(update, "更新未完成，请检查网络或稍后重试。");
+      }
     }
+  }
+
+  on("check-update-btn", () => checkUpdate());
+  on("update-dismiss-btn", () => {
+    showUpdate(update);
+    $("update-card").hidden = true;
   });
+  on("cancel-update-btn", () => showUpdate(update));
+  on("install-update-btn", installUpdate);
 
-  els.portInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") els.applyPortBtn.click();
-  });
+  function closePanel() {
+    panelEpoch++;
+    visible = false;
+    clearTimeout(stateTimer);
+    clearTimeout(quota.timer);
+    clearTimeout(models.timer);
+    showKey(false);
+    confirmRotation(false);
+    if (confirming && !installing) showUpdate(update);
+  }
 
-  els.modelSearch.addEventListener("input", renderModels);
-
-  els.refreshBtn.addEventListener("click", async () => {
-    await refreshState();
-    await refreshUpstream();
-    showToast("已刷新状态与额度");
-  });
-
-  window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && invoke) {
-      invoke("hide_popover").catch(() => {});
+  function openPanel(useInitialState = false) {
+    if (!invoke || visible) return;
+    panelEpoch++;
+    visible = true;
+    if (useInitialState === true) refreshResources([quota, models]);
+    else refresh();
+    clearTimeout(stateTimer);
+    stateTimer = setTimeout(poll, 10000);
+    if (!checkedAtLaunch) {
+      checkedAtLaunch = true;
+      checkUpdate(true);
     }
-  });
+  }
 
-  els.checkUpdateBtn.addEventListener("click", () => {
-    updateDismissed = false;
-    runCheckUpdate(false);
+  window.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+    if (confirming && !installing) showUpdate(update);
+    else if (!$("cancel-rotate-btn").hidden) confirmRotation(false);
+    else if (page !== "home") openPage("home");
+    else if (invoke) invoke("hide_popover").catch(() => {});
   });
-
-  els.updateDismissBtn.addEventListener("click", () => {
-    updateDismissed = true;
-    els.updateCard.hidden = true;
+  window.addEventListener("focus", openPanel);
+  window.addEventListener("blur", closePanel);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) closePanel();
+    else if (document.hasFocus()) openPanel();
   });
-
-  els.installUpdateBtn.addEventListener("click", installUpdate);
 
   if (listen) {
-    listen("update-available", (event) => {
-      updateInfo = event.payload;
-      if (updateInfo?.currentVersion) els.appVersion.textContent = `v${updateInfo.currentVersion}`;
-      updateDismissed = false;
-      renderUpdateCard();
-      showToast(`发现新版本 v${updateInfo.version}`);
-    }).catch(() => {});
-    listen("update-none", () => {
-      updateInfo = { currentVersion: (updateInfo?.currentVersion ?? "").replace(/^v/, ""), available: false };
-      renderUpdateCard();
-      showToast("已是最新版本");
-    }).catch(() => {});
-    listen("update-error", (event) => {
-      showToast(`检查更新失败：${event.payload || "网络错误"}`);
-    }).catch(() => {});
-    listen("update-progress", (event) => {
-      const p = event.payload || {};
-      const dl = Number(p.downloaded) || 0;
-      const total = p.contentLength ? Number(p.contentLength) : null;
-      if (p.phase === "started") {
-        updateBusy = true;
-        setUpdateUi("downloading", p.message || "正在准备下载…", 0);
-      } else if (p.phase === "downloading") {
-        updateBusy = true;
-        const pct = total && total > 0 ? (dl / total) * 100 : null;
-        const msg = total && total > 0
-          ? `正在下载 v${p.version} · ${fmtBytes(dl)} / ${fmtBytes(total)}（${pct.toFixed(0)}%）`
-          : `正在下载 v${p.version} · ${fmtBytes(dl)}`;
-        setUpdateUi("downloading", msg, pct ?? undefined);
-      } else if (p.phase === "installing") {
-        updateBusy = true;
-        setUpdateUi("installing", p.message || "正在安装并重启…", 100);
-      } else if (p.phase === "restarting") {
-        updateBusy = true;
-        setUpdateUi("restarting", p.message || "正在重启 LoopBuddy…", 100);
-      }
-    }).catch(() => {});
+    const subscribe = (name, fn) => listen(name, fn).catch(() => {});
+    subscribe("panel-opened", openPanel);
+    subscribe("panel-hidden", closePanel);
+    subscribe("update-available", (event) => {
+      checkVersion++;
+      showUpdate(event.payload);
+      $("body").scrollTop = 0;
+    });
+    subscribe("update-none", () => {
+      checkVersion++;
+      showUpdate(null);
+      toast("已是最新版本");
+    });
+    subscribe("update-busy", () => toast("正在更新，完成前请勿退出"));
+    subscribe("update-error", () => toast("检查更新失败，请检查网络"));
+    subscribe("update-progress", (event) => {
+      if (installing) progress(event.payload);
+    });
   }
-
-  async function boot() {
-    if (!invoke) {
-      els.statusLabel.textContent = "预览模式（未连接 Tauri 运行时）";
-      return;
-    }
-    try {
-      const ver = await invoke("get_app_version").catch(() => null);
-      if (ver) els.appVersion.textContent = `v${ver}`;
-      await refreshState();
-      await refreshUpstream();
-    } catch (err) {
-      showToast(`初始化失败：${err}`);
-    }
-    runCheckUpdate(true);
-    setInterval(() => {
-      refreshState().catch(() => {});
-    }, 5000);
+  if (!invoke) {
+    setText("status-label", "预览模式 · 未连接本机服务");
+    return;
   }
-
-  boot();
+  controls();
+  request("get_app_version").then((v) => setText("app-version", `v${v}`)).catch(() => {});
+  // The native focus event can precede IPC listener registration. Trust its
+  // visibility bit on first load unless a newer open/hide event already won.
+  readState().then((changed) => {
+    const shown = snap?.visible ?? (!document.hidden && (document.hasFocus?.() ?? true));
+    if (!panelEpoch && shown) openPanel(changed !== null);
+  });
 })();

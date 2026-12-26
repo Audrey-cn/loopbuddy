@@ -367,31 +367,17 @@ impl AuthStore {
         resolve_desktop_auth_path(variant)
     }
 
-    /// Loads the freshest credential (whichever of desktop auth or bridge cache has later
-    /// `expires_at_ms`), returning `(credential, source_label)`.
+    /// A cache can supplement a confirmed desktop account, never establish one.
     pub async fn load_effective(&self, variant: Variant) -> Result<(Credential, &'static str)> {
         let desktop_path = self.desktop_path(variant)?;
-        let desktop_res = read_desktop_auth_file(&desktop_path, variant, &self.key_provider).await;
-        let cached = self.read_token_cache(variant);
-
-        match (desktop_res, cached) {
-            (Ok(desktop), Some(cache)) => {
-                // Only prefer cache if it belongs to the same account (when uid is known) and has
-                // a strictly fresher expiration timestamp.
-                let same_account = match (&desktop.uid, &cache.uid) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                };
-                if same_account && cache.expires_at_ms > desktop.expires_at_ms {
-                    Ok((cache, "bridge-cache"))
-                } else {
-                    Ok((desktop, "desktop-readonly"))
-                }
-            }
-            (Ok(desktop), None) => Ok((desktop, "desktop-readonly")),
-            (Err(_), Some(cache)) => Ok((cache, "bridge-cache")),
-            (Err(err), None) => Err(err),
+        let desktop = read_desktop_auth_file(&desktop_path, variant, &self.key_provider).await?;
+        if let Some(cache) = self.read_token_cache(variant)
+            && same_account(&desktop, &cache)
+            && cache.expires_at_ms > desktop.expires_at_ms
+        {
+            return Ok((cache, "bridge-cache"));
         }
+        Ok((desktop, "desktop-readonly"))
     }
 
     /// Persists a refreshed credential to the bridge-owned `0600` cache file.
@@ -410,5 +396,41 @@ impl AuthStore {
             return None;
         }
         Some(cred)
+    }
+}
+
+fn same_account(current: &Credential, cached: &Credential) -> bool {
+    current.uid.as_ref().is_some_and(|uid| !uid.trim().is_empty())
+        && current.uid == cached.uid
+        && current.enterprise_id == cached.enterprise_id
+}
+
+#[cfg(test)]
+mod account_scope_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn absent_desktop_account_does_not_reuse_yesterdays_cached_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(ConfigStore::with_dir(dir.path()))
+            .with_desktop_override(dir.path().join("absent"));
+        let previous = Credential {
+            access_token: "synthetic-only".into(),
+            refresh_token: None,
+            expires_at_ms: now_unix_ms() + 60000,
+            refresh_expires_at_ms: None,
+            domain: None,
+            uid: Some("old".into()),
+            enterprise_id: None,
+            nickname: None,
+        };
+        let mut switched = previous.clone();
+        assert!(same_account(&switched, &previous));
+        switched.enterprise_id = Some("different".into());
+        assert!(!same_account(&switched, &previous));
+        switched.uid = None;
+        assert!(!same_account(&switched, &switched));
+        store.save_refreshed_cache(Variant::Cn, &previous).unwrap();
+        assert!(store.load_effective(Variant::Cn).await.is_err());
     }
 }

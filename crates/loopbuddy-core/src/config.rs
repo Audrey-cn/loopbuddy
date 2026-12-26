@@ -99,6 +99,24 @@ impl FromStr for Variant {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Preferences {
+    pub tray_quota: bool,
+    pub low_credit_threshold: u32,
+    pub expiry_days: u16,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            tray_quota: false,
+            low_credit_threshold: 100,
+            expiry_days: 3,
+        }
+    }
+}
+
 /// Persistent bridge settings stored at `~/.config/loopbuddy/config.json` (`0600`).
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BridgeConfig {
@@ -106,10 +124,13 @@ pub struct BridgeConfig {
     pub variant: Variant,
     #[serde(default = "default_port")]
     pub port: u16,
-    #[serde(default = "generate_api_key")]
+    // load_or_init generates and saves an absent key on first read.
+    #[serde(default)]
     pub api_key: String,
     #[serde(default = "default_auto_start")]
     pub auto_start: bool,
+    #[serde(default)]
+    pub preferences: Preferences,
 }
 
 const fn default_port() -> u16 {
@@ -127,6 +148,7 @@ impl Default for BridgeConfig {
             port: DEFAULT_PORT,
             api_key: generate_api_key(),
             auto_start: true,
+            preferences: Preferences::default(),
         }
     }
 }
@@ -224,37 +246,71 @@ impl ConfigStore {
         self.dir.join(variant.token_cache_filename())
     }
 
-    /// Loads `config.json`, or creates and persists a fresh default config (`0600`) on first run.
-    pub fn load_or_init(&self) -> Result<BridgeConfig> {
+    fn lock_settings(&self) -> Result<fs::File> {
+        fs::create_dir_all(&self.dir)?;
+        let lock = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join("config.lock"))?;
+        lock.try_lock()
+            .map_err(|_| BridgeError::Config("CONFIG_BUSY".into()))?;
+        Ok(lock)
+    }
+
+    fn read_existing(&self) -> Result<Option<BridgeConfig>> {
         let path = self.config_path();
-        if !path.exists() {
-            let cfg = BridgeConfig::default();
-            self.save(&cfg)?;
+        match fs::read(&path) {
+            Ok(raw) => serde_json::from_slice(&raw).map(Some).map_err(|err| {
+                BridgeError::Config(format!("failed to parse {}: {err}", path.display()))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Readers of a valid configuration need no write access. Re-read after
+    /// obtaining the write lock to avoid competing first-run initializations.
+    pub fn load_or_init(&self) -> Result<BridgeConfig> {
+        if let Some(cfg) = self.read_existing()?
+            && cfg.validate().is_ok()
+        {
             return Ok(cfg);
         }
-
-        let raw = fs::read_to_string(&path)?;
-        let mut cfg: BridgeConfig = serde_json::from_str(&raw).map_err(|err| {
-            BridgeError::Config(format!("failed to parse {}: {err}", path.display()))
-        })?;
-
-        let mut needs_save = false;
+        let _lock = self.lock_settings()?;
+        let mut cfg = self.read_existing()?.unwrap_or_default();
         if cfg.api_key.trim().len() < 16 {
             cfg.api_key = generate_api_key();
-            needs_save = true;
         }
         if cfg.port < 1024 {
             cfg.port = DEFAULT_PORT;
-            needs_save = true;
         }
-        if needs_save {
-            self.save(&cfg)?;
-        }
+        self.write_config(&cfg)?;
         Ok(cfg)
+    }
+
+    /// Reject a stale writer rather than replacing a newer key, port or preference.
+    pub(crate) fn save_if_current(
+        &self,
+        expected: &BridgeConfig,
+        next: &BridgeConfig,
+    ) -> Result<()> {
+        let _lock = self.lock_settings()?;
+        if self.read_existing()?.as_ref() != Some(expected) {
+            return Err(BridgeError::Config(
+                "CONFIG_CHANGED · 配置已由其他进程更新，请重新启动 LoopBuddy".into(),
+            ));
+        }
+        self.write_config(next)
     }
 
     /// Atomically writes `config.json` with owner-only `0600` permissions.
     pub fn save(&self, cfg: &BridgeConfig) -> Result<()> {
+        let _lock = self.lock_settings()?;
+        self.write_config(cfg)
+    }
+
+    fn write_config(&self, cfg: &BridgeConfig) -> Result<()> {
         cfg.validate()?;
         let data = serde_json::to_vec_pretty(cfg)?;
         write_secret_file(&self.config_path(), &data)
@@ -262,8 +318,10 @@ impl ConfigStore {
 
     /// Rotates the local Bearer API key and persists the updated config atomically.
     pub fn rotate_api_key(&self, cfg: &mut BridgeConfig) -> Result<String> {
-        cfg.api_key = generate_api_key();
-        self.save(cfg)?;
+        let mut next = cfg.clone();
+        next.api_key = generate_api_key();
+        self.save_if_current(cfg, &next)?;
+        *cfg = next;
         Ok(cfg.api_key.clone())
     }
 }
