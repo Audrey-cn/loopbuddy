@@ -37,6 +37,44 @@ pub struct BridgeMetrics {
     pub requests_total: AtomicU64,
     pub chat_requests: AtomicU64,
     pub errors_total: AtomicU64,
+    recent: std::sync::Mutex<RecentModels>,
+}
+
+// Opt-in desktop-only list. Never retain arbitrary model strings supplied by clients.
+#[derive(Debug, Default)]
+struct RecentModels {
+    generation: u64,
+    catalog: std::collections::HashSet<String>,
+    used: Vec<String>,
+}
+
+impl RecentModels {
+    fn record(&mut self, generation: u64, model: String) {
+        if generation == self.generation && self.catalog.contains(&model) {
+            self.used.retain(|id| id != &model);
+            self.used.insert(0, model);
+            self.used.truncate(3);
+        }
+    }
+}
+
+impl BridgeMetrics {
+    pub fn set_catalog(&self, ids: impl Iterator<Item = String>) {
+        let mut list = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        list.catalog = ids.collect();
+        if list.catalog.is_empty() {
+            list.generation = list.generation.wrapping_add(1);
+            list.used.clear();
+        }
+    }
+
+    pub fn recent_models(&self) -> Vec<String> {
+        self.recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .used
+            .clone()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -262,6 +300,7 @@ async fn model_catalog(state: &AppState) -> Result<Value> {
                 "rate": m.rate,
                 "effective_rate": m.effective_rate,
                 "discount_active": m.discount_active,
+                "discount_end_at": m.discount_end_at,
                 "badges": m.badges,
                 "is_free": m.is_free,
                 "supports_tools":m.supports_tools,
@@ -284,6 +323,7 @@ struct ChatReceipt {
     writer: UsageWriter,
     tokens: Option<u64>,
     recorded: bool,
+    model: Option<(u64, String)>,
 }
 
 impl ChatReceipt {
@@ -295,6 +335,7 @@ impl ChatReceipt {
             writer,
             tokens: None,
             recorded: false,
+            model: None,
         }
     }
 
@@ -311,6 +352,15 @@ impl ChatReceipt {
         self.recorded = true;
         if matches!(outcome, Outcome::Failed) {
             self.metrics.errors_total.fetch_add(1, Ordering::Release);
+        }
+        if matches!(outcome, Outcome::Completed)
+            && let Some((generation, id)) = self.model.take()
+        {
+            self.metrics
+                .recent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(generation, id);
         }
         self.writer.submit(outcome, self.tokens);
     }
@@ -364,6 +414,16 @@ async fn handle_chat_completions(
     }
     let client_wants_stream = payload["stream"].as_bool().unwrap_or(false);
     let requested_model = payload["model"].as_str().map(str::to_string);
+    receipt.model = requested_model.as_ref().and_then(|id| {
+        let list = state
+            .metrics
+            .recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        list.catalog
+            .contains(id)
+            .then(|| (list.generation, id.clone()))
+    });
     let variant = state.config.read().await.variant;
     let upstream = tokio::select! {
         biased;

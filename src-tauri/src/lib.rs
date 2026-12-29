@@ -1,3 +1,4 @@
+mod popup;
 use loopbuddy_core::{
     BridgeManager, BridgeSnapshot,
     config::Variant,
@@ -28,6 +29,7 @@ struct AppBridgeState {
 
 #[derive(Default)]
 struct PanelStatus {
+    catalog_owner: Option<AccountKey>,
     startup_error: Option<String>,
     generation: u64,
     quota: Option<(AccountKey, Instant, String)>,
@@ -58,6 +60,7 @@ fn account_key(snap: &BridgeSnapshot) -> AccountKey {
 struct PanelSnapshot {
     #[serde(flatten)]
     state: BridgeSnapshot,
+    recent_models: Vec<String>,
     startup_error: Option<String>,
     update_mode: &'static str,
     visible: bool,
@@ -77,6 +80,15 @@ fn quota_label(remaining: Option<f64>, unlimited: bool) -> String {
         Some(n) if n >= 100.0 || n.fract() == 0.0 => format!("{n:.0}"),
         Some(n) => format!("{n:.2}"),
         None => "—".into(),
+    }
+}
+
+fn tray_title(amount: Option<&str>, service: bool, running: bool) -> Option<String> {
+    let label = if running { "运行中" } else { "已停止" };
+    match (amount, service) {
+        (Some(value), true) => Some(format!("{value} · {label}")),
+        (None, true) => Some(label.into()),
+        (value, false) => value.map(str::to_owned),
     }
 }
 
@@ -103,11 +115,20 @@ fn render_tray(app: &AppHandle, snap: &BridgeSnapshot, status: &mut PanelStatus)
         "服务已停止".into()
     };
     if let Some(tray) = app.tray_by_id("main-tray") {
-        let _ = tray.set_title(if enabled { Some(amount) } else { None });
+        let _ = tray.set_title(tray_title(
+            enabled.then_some(amount),
+            snap.preferences.tray_service,
+            snap.running,
+        ));
         let _ = tray.set_tooltip(Some(format!("LoopBuddy · {service}\n{quota}")));
     }
     if let Some(item) = app.try_state::<MenuItem<tauri::Wry>>() {
-        let _ = item.set_text(quota);
+        let text = match (enabled, snap.preferences.tray_service) {
+            (true, true) => format!("{quota} · {service}"),
+            (false, true) => service,
+            _ => quota,
+        };
+        let _ = item.set_text(text);
     }
 }
 
@@ -125,7 +146,14 @@ async fn panel(
     {
         render_tray(app, &snap, &mut status);
     }
+    let metrics = &state.manager.server().app_state().metrics;
+    let owner = account_key(&snap);
+    if status.catalog_owner.as_ref() != Some(&owner) || snap.preferences.quota_only {
+        metrics.set_catalog(std::iter::empty());
+        status.catalog_owner = Some(owner);
+    }
     Ok(PanelSnapshot {
+        recent_models: metrics.recent_models(),
         state: snap,
         startup_error: status.startup_error.clone(),
         visible: visible(app),
@@ -154,18 +182,76 @@ async fn doctor(app: AppHandle) -> Result<Report, String> {
 }
 
 #[tauri::command]
+async fn usage_history(
+    state: State<'_, AppBridgeState>,
+) -> Result<Vec<loopbuddy_core::usage::UsageDay>, String> {
+    state
+        .manager
+        .store()
+        .usage_history()
+        .map_err(|_| "用量历史读取失败".into())
+}
+
+#[tauri::command]
+async fn verify_model(
+    model: String,
+    variant: Variant,
+    state: State<'_, AppBridgeState>,
+) -> Result<(), String> {
+    let _busy = state
+        .installing
+        .try_lock()
+        .map_err(|_| "服务忙，请稍后再试")?;
+    let current = state.manager.snapshot().await;
+    if current.preferences.quota_only {
+        return Err("请先退出纯额度模式".into());
+    }
+    if current.account.is_none()
+        || state.status.lock().await.catalog_owner.as_ref() != Some(&account_key(&current))
+    {
+        return Err("账号已变化，请刷新后重新确认。".into());
+    }
+    state
+        .manager
+        .verify_model(model, variant)
+        .await
+        .map_err(str::to_owned)
+}
+
+async fn save_mode(
+    manager: &BridgeManager,
+    preferences: Preferences,
+    auto_start: bool,
+) -> Result<(), String> {
+    let stop = preferences.quota_only && manager.server().is_running().await;
+    if stop {
+        manager.stop_server().await.map_err(|e| e.to_string())?;
+    }
+    if let Err(err) = manager.set_preferences(preferences, auto_start).await {
+        if stop {
+            manager
+                .start_server()
+                .await
+                .map_err(|_| "MODE_RESTORE_FAILED")?;
+        }
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn set_preferences(
     preferences: Preferences,
     auto_start: bool,
     state: State<'_, AppBridgeState>,
     app: AppHandle,
 ) -> Result<PanelSnapshot, String> {
+    let _guard = state.installing.try_lock().map_err(|_| "UPDATE_BUSY")?;
     let enable = preferences.tray_quota && !state.manager.config().await.preferences.tray_quota;
-    state
-        .manager
-        .set_preferences(preferences, auto_start)
-        .await
-        .map_err(|e| e.to_string())?;
+    save_mode(&state.manager, preferences, auto_start).await?;
+    if state.manager.config().await.preferences.quota_only {
+        state.status.lock().await.startup_error = None;
+    }
     if enable {
         let handle = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -181,6 +267,9 @@ async fn change_running(
     enabled: bool,
 ) -> Result<PanelSnapshot, String> {
     let _guard = state.installing.try_lock().map_err(|_| "UPDATE_BUSY")?;
+    if enabled && state.manager.config().await.preferences.quota_only {
+        return Err("请在设置中退出纯额度模式".into());
+    }
     let result = state
         .manager
         .set_running(enabled)
@@ -206,6 +295,7 @@ async fn set_variant(
     state: State<'_, AppBridgeState>,
     app: AppHandle,
 ) -> Result<PanelSnapshot, String> {
+    let _guard = state.installing.try_lock().map_err(|_| "UPDATE_BUSY")?;
     let parsed = Variant::from_str(&variant).map_err(|e| e.to_string())?;
     state
         .manager
@@ -222,6 +312,7 @@ async fn set_port(
     state: State<'_, AppBridgeState>,
     app: AppHandle,
 ) -> Result<PanelSnapshot, String> {
+    let _guard = state.installing.try_lock().map_err(|_| "UPDATE_BUSY")?;
     state
         .manager
         .set_port(port)
@@ -249,6 +340,9 @@ const REFRESH_LIMIT: Duration = Duration::from_secs(40);
 #[tauri::command]
 async fn refresh_models(state: State<'_, AppBridgeState>) -> Result<Vec<ModelInfo>, String> {
     let snap = state.manager.snapshot().await;
+    if snap.preferences.quota_only {
+        return Err("纯额度模式已暂停模型刷新".into());
+    }
     let models = tokio::time::timeout(
         REFRESH_LIMIT,
         state.manager.client().fetch_models(snap.variant),
@@ -256,8 +350,18 @@ async fn refresh_models(state: State<'_, AppBridgeState>) -> Result<Vec<ModelInf
     .await
     .map_err(|_| "目录请求超时")?
     .map_err(|_| "无法获取模型目录，请检查登录和网络")?;
-    if account_key(&snap) != account_key(&state.manager.snapshot().await) {
+    let current = state.manager.snapshot().await;
+    if account_key(&snap) != account_key(&current) || current.preferences.quota_only {
         return Err("账号已变化，请刷新".into());
+    }
+    let status = state.status.lock().await;
+    if status.catalog_owner.as_ref() == Some(&account_key(&snap)) {
+        state
+            .manager
+            .server()
+            .app_state()
+            .metrics
+            .set_catalog(models.iter().map(|m| m.id.clone()));
     }
     Ok(models)
 }
@@ -526,8 +630,7 @@ async fn install_update_and_restart(
 #[tauri::command]
 async fn hide_popover(app: AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.emit("panel-hidden", ());
-        let _ = window.hide();
+        popup::hide(&window);
     }
     Ok(())
 }
@@ -624,8 +727,7 @@ fn toggle_popover_window(app: &AppHandle, anchor: Option<PhysicalPosition<f64>>)
     };
 
     if window.is_visible().unwrap_or(false) {
-        let _ = window.emit("panel-hidden", ());
-        let _ = window.hide();
+        popup::hide(&window);
         return;
     }
 
@@ -637,7 +739,7 @@ fn toggle_popover_window(app: &AppHandle, anchor: Option<PhysicalPosition<f64>>)
         let scale = monitor.scale_factor();
         let (w, h) = (work.size.width as f64, work.size.height as f64);
         let width = (400.0 * scale).min((w - 16.0).max(1.0)).round();
-        let height = (760.0 * scale).min((h - 16.0).max(1.0)).round();
+        let height = (popup::height() * scale).min((h - 16.0).max(1.0)).round();
         let _ = window.set_size(tauri::PhysicalSize::new(width as u32, height as u32));
         let (x, y) = (work.position.x as f64, work.position.y as f64);
         let pos = anchor.unwrap_or(PhysicalPosition::new(x + w / 2.0, y + (h - height) / 2.0));
@@ -662,6 +764,10 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             get_state,
+            popup::fit_panel,
+            popup::set_pinned,
+            verify_model,
+            usage_history,
             doctor,
             set_preferences,
             open_releases,
@@ -731,6 +837,13 @@ pub fn run() {
                                 }
                                 return;
                             };
+                            if state.manager.config().await.preferences.quota_only {
+                                if !visible(&handle) {
+                                    toggle_popover_window(&handle, None);
+                                }
+                                let _ = handle.emit("mode-settings", ());
+                                return;
+                            }
                             let running = state.manager.server().is_running().await;
                             if let Err(err) = change_running(&handle, &state, !running).await {
                                 error!("tray toggle failed: {err}");
@@ -822,9 +935,8 @@ pub fn run() {
                     if let WindowEvent::Focused(focused) = event {
                         if *focused {
                             let _ = win.emit("panel-opened", ());
-                        } else {
-                            let _ = win.emit("panel-hidden", ());
-                            let _ = win.hide();
+                        } else if !popup::is_pinned() {
+                            popup::hide(&win);
                         }
                     }
                 });
@@ -835,8 +947,10 @@ pub fn run() {
             };
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                let state = handle.state::<AppBridgeState>();
+                let startup = state.installing.lock().await;
                 let cfg = startup_manager.config().await;
-                if cfg.auto_start {
+                if cfg.auto_start && !cfg.preferences.quota_only {
                     match startup_manager.start_server().await {
                         Ok(port) => info!("auto-started LoopBuddy on 127.0.0.1:{port}"),
                         Err(err) => {
@@ -850,7 +964,7 @@ pub fn run() {
                         }
                     }
                 }
-                let state = handle.state::<AppBridgeState>();
+                drop(startup);
                 let _ = panel(&handle, &state, true).await;
                 loop {
                     if startup_manager.config().await.preferences.tray_quota && !visible(&handle) {
@@ -924,6 +1038,50 @@ mod tests {
         }
         manager.stop_server().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn quota_mode_stops_listener_and_restores_it_on_stale_write() {
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let dir =
+            std::env::temp_dir().join(format!("loopbuddy-mode-{}-{port}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = loopbuddy_core::config::ConfigStore::with_dir(&dir);
+        let manager = BridgeManager::init_with_store(store.clone()).unwrap();
+        manager.set_port(port).await.unwrap();
+        manager.start_server().await.unwrap();
+        let mode = Preferences {
+            quota_only: true,
+            ..Default::default()
+        };
+        save_mode(&manager, mode.clone(), true).await.unwrap();
+        assert!(!manager.server().is_running().await);
+        assert!(store.load_or_init().unwrap().preferences.quota_only);
+        save_mode(&manager, Preferences::default(), true)
+            .await
+            .unwrap();
+        manager.start_server().await.unwrap();
+        let other = BridgeManager::init_with_store(store).unwrap();
+        other.set_variant(Variant::Global).await.unwrap();
+        assert!(save_mode(&manager, mode, true).await.is_err());
+        assert_eq!(manager.server().bound_port().await, Some(port));
+        manager.stop_server().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tray_fields_are_independent() {
+        assert_eq!(tray_title(None, false, true), None);
+        assert_eq!(tray_title(None, true, false).as_deref(), Some("已停止"));
+        assert_eq!(tray_title(Some("12"), false, true).as_deref(), Some("12"));
+        assert_eq!(
+            tray_title(Some("12"), true, true).as_deref(),
+            Some("12 · 运行中")
+        );
     }
 
     #[test]

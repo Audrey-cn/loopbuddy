@@ -45,6 +45,8 @@ pub struct ModelInfo {
     pub effective_rate: Option<f64>,
     /// `true` when a promotion discount is in effect right now.
     pub discount_active: bool,
+    /// UTC end of the selected discount's continuous active window, if known.
+    pub discount_end_at: Option<String>,
     pub badges: Vec<ModelBadge>,
     pub is_free: bool,
     /// Only declared capabilities are reported. Missing capability metadata is unknown.
@@ -75,6 +77,7 @@ struct Promo {
     visible: bool,
     active: bool,
     discounted_rate: Option<f64>,
+    discount_end: Option<DateTime<Utc>>,
     next_change: Option<DateTime<Utc>>,
 }
 
@@ -761,6 +764,7 @@ fn parse_hhmm(s: &str) -> Option<u32> {
 struct Schedule {
     in_range: bool,
     active: bool,
+    active_until: Option<DateTime<Utc>>,
     next_change: Option<DateTime<Utc>>,
 }
 
@@ -771,7 +775,7 @@ fn schedule_status(schedule: Option<&Value>, now: DateTime<Utc>) -> Option<Sched
         return Some(Schedule {
             in_range: true,
             active: true,
-            next_change: None,
+            ..Schedule::default()
         });
     };
     let fields = schedule.as_object()?;
@@ -806,6 +810,7 @@ fn schedule_status(schedule: Option<&Value>, now: DateTime<Utc>) -> Option<Sched
         }
     }
     let mut active = true;
+    let mut active_until = next_change;
     if let Some(daily) = fields.get("daily") {
         let local = now.with_timezone(&zone?);
         let now_min = local.hour() * 60 + local.minute();
@@ -815,19 +820,21 @@ fn schedule_status(schedule: Option<&Value>, now: DateTime<Utc>) -> Option<Sched
             .from_local_datetime(&midnight)
             .single()?
             .to_utc();
-        active = false;
+        let mut open_windows = 0;
+        let mut edges = Vec::new();
         for w in daily.as_array()? {
             let start = parse_hhmm(w.get("start")?.as_str()?)?;
             let end = parse_hhmm(w.get("end")?.as_str()?)?;
             if start >= 1440 || start == end {
                 return None;
             }
-            active |= if start < end {
+            let open = if start < end {
                 start <= now_min && now_min < end
             } else {
                 now_min >= start || now_min < end
             };
-            for minute in [start, end] {
+            open_windows += i32::from(open);
+            for (minute, delta) in [(start, 1), (end, -1)] {
                 let edge = if minute <= now_min {
                     minute + 1440
                 } else {
@@ -836,12 +843,28 @@ fn schedule_status(schedule: Option<&Value>, now: DateTime<Utc>) -> Option<Sched
                 let instant =
                     midnight.checked_add_signed(ChronoDuration::minutes(i64::from(edge)))?;
                 next_change = Some(next_change.map_or(instant, |cur| cur.min(instant)));
+                edges.push((instant, delta));
             }
+        }
+        active = open_windows > 0;
+        if active {
+            // Apply simultaneous starts before ends so touching windows stay continuous.
+            edges.sort_unstable_by_key(|&(instant, delta)| (instant, -delta));
+            for (instant, delta) in edges {
+                open_windows += delta;
+                if open_windows == 0 {
+                    active_until = Some(active_until.map_or(instant, |until| until.min(instant)));
+                    break;
+                }
+            }
+        } else {
+            active_until = None;
         }
     }
     Some(Schedule {
         in_range: true,
         active,
+        active_until,
         next_change,
     })
 }
@@ -915,6 +938,7 @@ fn build_promo_index(data: &Value, now: DateTime<Utc>) -> HashMap<String, Vec<Pr
                         schedule.in_range
                     },
                 active: schedule.active,
+                discount_end: schedule.active_until,
                 next_change: schedule.next_change,
                 discounted_rate: parse_rate_value(
                     discount.and_then(|d| d.get("discountedCredits")),
@@ -1047,6 +1071,7 @@ fn parse_models_at(root: &Value, now: DateTime<Utc>) -> Vec<ModelInfo> {
         let mut badges: Vec<ModelBadge> = Vec::new();
         let mut effective_rate = rate;
         let mut discount_active = false;
+        let mut discount_end_at = None;
         let next_change_at = model_promos
             .iter()
             .filter_map(|p| p.next_change)
@@ -1060,6 +1085,7 @@ fn parse_models_at(root: &Value, now: DateTime<Utc>) -> Vec<ModelInfo> {
             {
                 effective_rate = Some(discounted);
                 discount_active = true;
+                discount_end_at = promo.discount_end.map(format_instant);
             }
             if !promo.visible {
                 continue;
@@ -1088,6 +1114,7 @@ fn parse_models_at(root: &Value, now: DateTime<Utc>) -> Vec<ModelInfo> {
             rate,
             effective_rate,
             discount_active,
+            discount_end_at,
             badges,
             is_free,
             supports_tools: capability(
@@ -1634,6 +1661,14 @@ mod tests {
             Some("2030-01-01T22:00:00Z")
         );
         assert!(start.is_free && start.discount_active);
+        assert_eq!(start.discount_end_at, start.next_change_at);
+        assert_eq!(before.discount_end_at, None);
+        assert_eq!(
+            model("2030-01-02T22:00:00+08:00")
+                .discount_end_at
+                .as_deref(),
+            Some("2030-01-02T15:00:00Z")
+        );
         assert!(model("2030-01-02T01:00:00+08:00").is_free);
         assert_eq!(model("2030-01-02T06:00:00+08:00").effective_rate, Some(1.0));
         assert_eq!(
@@ -1643,6 +1678,40 @@ mod tests {
         let expired = model("2030-01-02T23:00:00+08:00");
         assert_eq!(expired.next_change_at, None);
         assert!(!expired.discount_active);
+        assert_eq!(expired.discount_end_at, None);
+    }
+
+    #[test]
+    fn selected_discount_end_spans_touching_and_overlapping_windows() {
+        let mut payload = json!({"models":[{"id":"model","credits":1}],
+        "modelPromotions":[
+            {"modelIds":["model"],"discount":{"discountedCredits":0},
+             "schedule":{"validUntil":"2030-01-01T01:30:00Z"}},
+            {"modelIds":["model"],"priority":1,"discount":{"discountedCredits":0.5},
+             "schedule":{"timezone":"UTC","daily":[
+                {"start":"23:00","end":"02:00"},
+                {"start":"01:00","end":"03:00"},
+                {"start":"03:00","end":"04:00"}]}}
+        ]});
+        let now = at("2030-01-01T00:30:00Z");
+        let selected = parse_models_at(&payload, now).remove(0);
+        assert_eq!(selected.effective_rate, Some(0.5));
+        assert_eq!(
+            selected.next_change_at.as_deref(),
+            Some("2030-01-01T01:00:00Z")
+        );
+        assert_eq!(
+            selected.discount_end_at.as_deref(),
+            Some("2030-01-01T04:00:00Z")
+        );
+        payload["modelPromotions"][1]["schedule"]["daily"] =
+            json!([{"start":"00:00","end":"24:00"}]);
+        assert_eq!(parse_models_at(&payload, now)[0].discount_end_at, None);
+        payload["modelPromotions"][1]["schedule"]["validUntil"] = json!("2030-01-02T10:00:00Z");
+        assert_eq!(
+            parse_models_at(&payload, now)[0].discount_end_at.as_deref(),
+            Some("2030-01-02T10:00:00Z")
+        );
     }
 
     #[test]

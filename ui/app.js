@@ -61,7 +61,7 @@
     }
   }
 
-  async function copy(text, label) {
+  async function copy(text, label, button) {
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
@@ -73,7 +73,11 @@
         return;
       }
     }
-    toast(`已复制${label}`);
+    setText("copy-status", `已复制${label}`);
+    button.classList.add("copied");
+    clearTimeout(button.feedbackTimer);
+    button.feedbackTimer = setTimeout(() => button.classList.remove("copied"), 1500);
+    return true;
   }
 
   function showKey(show) {
@@ -118,6 +122,7 @@
     $("notice").hidden = messages.length === 0;
   }
 
+  const quotaOnly = () => !!snap?.preferences?.quota_only;
   function controls() {
     for (const id of ["power-toggle", "var-cn", "var-global", "save-settings-btn", "apply-port-btn", "rotate-key-btn"]) {
       $(id).disabled = !snap || writing;
@@ -125,6 +130,11 @@
     for (const id of ["copy-url-btn", "copy-key-btn", "toggle-key-btn", "dispatch-key-btn", "dispatch-url-btn"]) {
       $(id).disabled = !snap;
     }
+    $("power-wrap").hidden = quotaOnly();
+    $("connect").hidden = $("catalog").hidden = quotaOnly() || !snap?.account;
+    $("welcome").hidden = !first || quotaOnly() || !snap?.account;
+    $("balance").hidden = !snap?.account;
+    paintCheck();
     $("refresh-btn").disabled = writing || models.busy;
     $("refresh-quota-btn").disabled = writing || quota.busy;
   }
@@ -133,24 +143,29 @@
     const nextScope = JSON.stringify([
       next.variant, !!next.account, next.account?.uid, next.account?.enterprise_id, next.account?.nickname,
     ]);
-    const changed = nextScope !== scope;
+    const quotaModeChanged = quotaOnly() !== !!next.preferences?.quota_only;
+    const changed = nextScope !== scope || quotaModeChanged;
+    if (changed || snap?.running !== next.running || snap?.port !== next.port || snap?.account?.is_expired !== next.account?.is_expired) resetCheck();
     if (changed || snap?.api_key !== next.api_key) reveal = false;
-    const modeChanged = !snap || next.update_mode !== snap.update_mode;
+    const recentChanged = JSON.stringify(snap?.recent_models) !== JSON.stringify(next.recent_models);
+    const usageChanged = snap?.usage?.date !== next.usage?.date || snap?.usage?.requests !== next.usage?.requests;
+    const updateModeChanged = !snap || next.update_mode !== snap.update_mode;
     const preferencesChanged = JSON.stringify(next.preferences) !== JSON.stringify(snap?.preferences);
     snap = next;
     lastError = "";
-    if (modeChanged && update && !$("update-card").hidden) showUpdate(update);
+    if (updateModeChanged && update && !$("update-card").hidden) showUpdate(update);
     scope = nextScope;
     if (changed) {
-      favorites = readFavorites();
+      catalog.reset();
+      direct(false);
       resetResource(quota);
       resetResource(models);
       $("pkg-details").open = false;
     } else if (preferencesChanged) {
       renderQuota(quota.data);
     }
-    $("status-dot").classList.toggle("running", next.running);
-    setText("status-label", next.running ? `本机已启动 · ${next.port}` : "本机已停止");
+    $("status-dot").classList.toggle("running", next.running && !quotaOnly());
+    setText("status-label", quotaOnly() ? "纯额度模式" : next.running ? `本机已启动 · ${next.port}` : "本机已停止");
     $("power-toggle").checked = next.running;
     setText("base-url", next.base_url);
     setText("dispatch-url", next.base_url);
@@ -166,7 +181,9 @@
     if (page !== "settings") fillSettings();
     notice();
     controls();
+    if (recentChanged) catalog.renderHistory();
     renderUsage();
+    if (page === "usage" && usageChanged) loadHistory();
     return changed;
   }
 
@@ -181,6 +198,9 @@
     } catch {
       if (version !== stateVersion) return null;
       scope = null;
+      snap = null;
+      resetCheck();
+      direct(false);
       resetResource(quota);
       resetResource(models);
       showKey(false);
@@ -188,6 +208,7 @@
       setText("status-label", "本机状态未知");
       setText("account-line", "账号状态未知");
       $("status-dot").classList.remove("running");
+      if (page !== "home" && page !== "doctor") openPage("home");
       notice();
       controls();
       return null;
@@ -209,7 +230,10 @@
       if (changed && visible) refreshResources([quota, models]);
       return next;
     } catch (err) {
-      if (String(err).includes("UPDATE_BUSY")) toast("正在更新，请稍后再切换服务");
+      if (String(err).includes("MODE_RESTORE_FAILED")) {
+        await request("get_state").then(renderState).catch(() => {});
+        toast("保存失败，服务未恢复，请重新启动服务");
+      } else if (String(err).includes("UPDATE_BUSY")) toast("服务忙，请稍后重试");
       else if (String(err).includes("CONFIG_CHANGED")) toast("配置已由其他进程更新，请重新启动 LoopBuddy");
       else if (String(err).includes("CONFIG_BUSY")) toast("正在保存其他更改，请稍后重试");
       else toast(failure);
@@ -227,8 +251,10 @@
     $("quota-alert").hidden = true;
     $("quota-bar").hidden = true;
     setText("quota-total", "");
+    $("cycle").hidden = true;
     if (!c) {
       setText("quota-remaining", "—");
+      setText("quota-total", quota.error ? "请检查登录和网络，点击刷新重试" : "正在读取…");
       return;
     }
     const unit = c.unit || "credits";
@@ -238,14 +264,22 @@
     const alerts = [];
     const low = !c.unlimited && unit === "credits" && hasBalance &&
       preferences.low_credit_threshold > 0 && c.remaining <= preferences.low_credit_threshold;
-    if (low) alerts.push(`余额偏低，剩余 ${fmt(c.remaining)} 积分`);
+    if (low && c.remaining > 0) alerts.push("余额偏低");
+    const cycle = [];
+    if (!c.unlimited && !hasBalance) cycle.push("未提供余额");
+    if (!c.unlimited && c.remaining === 0) cycle.push("余额已用完");
+    if (Date.parse(c.reset_time) > Date.now()) cycle.push(`${dateTime(c.reset_time)} 重置`);
     const left = Date.parse(c.next_expiry_at) - Date.now();
-    if (preferences.expiry_days > 0 && left > 0 && left <= preferences.expiry_days * 86_400_000) {
+    if (left > 0) {
       const amount = Number.isFinite(c.expiring_amount) ? `${fmt(c.expiring_amount)} 积分` : "套餐";
-      alerts.push(`${amount}将于 ${dateTime(c.next_expiry_at)} 到期`);
+      const line = `${amount}于 ${dateTime(c.next_expiry_at)} 到期`;
+      if (preferences.expiry_days > 0 && left <= preferences.expiry_days * 86_400_000) alerts.push(line);
+      else cycle.push(line);
     }
+    setText("cycle", cycle.join(" · "));
+    $("cycle").hidden = !cycle.length;
     setText("quota-remaining", c.unlimited ? "不限量" : fmt(c.remaining));
-    setText("quota-total", c.unlimited ? "" : `${hasTotal ? "/ " + fmt(c.total) + " " : ""}${unit}`);
+    setText("quota-total", c.unlimited ? "" : `${hasTotal ? "/ " + fmt(c.total) + " " : ""}${unit === "credits" ? "积分" : unit}`);
     if (!c.unlimited && hasTotal && c.total > 0 && hasBalance) {
       $("quota-bar").hidden = false;
       $("quota-bar").classList.toggle("low", low);
@@ -266,7 +300,7 @@
       const row = element("li");
       const title = element("div", "pkg-title");
       title.append(element("span", "", pkg.name),
-        element("span", "", `${fmt(pkg.remaining)} / ${fmt(pkg.total)} ${pkg.unit || unit}`));
+        element("span", "", `${fmt(pkg.remaining)} / ${fmt(pkg.total)} ${(pkg.unit || unit) === "credits" ? "积分" : pkg.unit || unit}`));
       row.append(title);
       const info = [];
       if (pkg.expired) info.push("已到期");
@@ -278,133 +312,28 @@
     }
   }
 
-  // Only public model IDs are persisted, independently for CN and Global.
-  let favorites = new Set();
-  const sessionFavorites = new Map();
-  const favoriteKey = () => `loopbuddy.favorites.${snap.variant}`;
-  function readFavorites() {
-    if (sessionFavorites.has(favoriteKey())) return sessionFavorites.get(favoriteKey());
-    try {
-      const stored = JSON.parse(localStorage.getItem(favoriteKey()));
-      return new Set(Array.isArray(stored) ? stored.filter((id) => typeof id === "string") : []);
-    } catch {
-      return new Set();
-    }
-  }
-  const capabilities = {tools: "工具调用", vision: "视觉", reasoning: "推理"};
-  const rate = (m) => m.effective_rate ?? m.rate;
-  const rateLabel = (r) => {
-    if (!Number.isFinite(r)) return "倍率未知";
-    return r > 0 && r < 0.005 ? "<0.005x" : `${r.toFixed(2)}x`;
-  };
-  const contextLabel = (n) => n >= 1000 && n % 1000 === 0 ? `${n / 1000}K` : fmt(n);
-
-  function filteredModels(data) {
-    const query = $("model-search").value.trim().toLowerCase();
-    const filter = $("model-filter").value;
-    const sort = $("model-sort").value;
-    const results = data.filter((m) => {
-      if ($("favorites-btn").getAttribute("aria-pressed") === "true" && !favorites.has(m.id)) return false;
-      if (query && !`${m.name || ""} ${m.id}`.toLowerCase().includes(query)) return false;
-      if (filter === "free") return m.is_free;
-      if (filter === "discount") return m.discount_active;
-      if (filter === "long") return m.max_input_tokens >= 128000;
-      if (filter in capabilities) return m[`supports_${filter}`] === true;
-      return true;
-    });
-    if (sort && sort !== "default") {
-      const score = sort === "context" ? (m) => m.max_input_tokens : rate;
-      results.sort((a, b) => {
-        const x = score(a), y = score(b);
-        if (Number.isFinite(x) !== Number.isFinite(y)) return Number.isFinite(x) ? -1 : 1;
-        return (sort === "asc" ? x - y : y - x) || a.id.localeCompare(b.id);
-      });
-    }
-    return results;
-  }
-
-  function favoriteButton(model) {
-    const btn = element("button", "favorite");
-    btn.type = "button";
-    function paint() {
-      const selected = favorites.has(model.id);
-      btn.textContent = selected ? "★" : "☆";
-      btn.setAttribute("aria-pressed", String(selected));
-      btn.setAttribute("aria-label", `收藏 ${model.id}`);
-      btn.title = selected ? "取消收藏" : "收藏";
-    }
-    paint();
-    btn.addEventListener("click", () => {
-      if (favorites.has(model.id)) favorites.delete(model.id);
-      else favorites.add(model.id);
-      try { localStorage.setItem(favoriteKey(), JSON.stringify([...favorites])); }
-      catch {
-        sessionFavorites.set(favoriteKey(), favorites);
-        toast("本地存储不可用，收藏仅本次有效");
-      }
-      if ($("favorites-btn").getAttribute("aria-pressed") === "true") {
-        renderModels();
-        $("favorites-btn").focus();
-      } else paint();
-    });
-    return btn;
-  }
-
-  function modelRow(m) {
-    const item = element("li", "model-item");
-    const button = element("button", "model-copy");
-    button.type = "button";
-    const title = element("span");
-    title.append(element("span", "model-name", m.name || m.id));
-    const base = m.rate, effective = rate(m);
-    const price = element("span", "model-rate", m.is_free ? "免费" : rateLabel(effective));
-    if (m.discount_active || m.is_free) price.classList.add("positive");
-    if (m.discount_active && Number.isFinite(base) && base !== effective) {
-      price.append(element("s", "", rateLabel(base)));
-    }
-    title.append(price);
-    const meta = element("span", "model-meta");
-    if (m.name && m.name !== m.id) meta.append(element("span", "model-id", m.id));
-    if (m.max_input_tokens) meta.append(element("span", "", `${contextLabel(m.max_input_tokens)} 输入`));
-    if (m.max_output_tokens) meta.append(element("span", "", `${contextLabel(m.max_output_tokens)} 输出`));
-    for (const [key, label] of Object.entries(capabilities)) {
-      if (m[`supports_${key}`] === true) meta.append(element("span", "", label));
-    }
-    const tips = [m.id, m.description];
-    for (const b of m.badges || []) {
-      const pill = element("span", b.active ? "model-badge" : "model-badge inactive",
-        b.active ? b.label : `${b.label} · 未生效`);
-      meta.append(pill);
-      if (b.text) tips.push(`${b.label} · ${b.text}`);
-    }
-    button.title = [...tips.filter(Boolean), "点击复制模型 ID"].join("\n");
-    button.append(title, meta);
-    button.setAttribute("aria-label", `复制模型 ID ${m.id}，${title.textContent}，${meta.textContent}`);
-    button.addEventListener("click", () => copy(m.id, `模型 ID · ${m.id}`));
-    item.append(button, favoriteButton(m));
-    return item;
-  }
-
+  const catalog = window.createCatalog({$, element, setText, fmt, dateTime, toast, copy,
+    getSnap: () => snap, getModels: () => models.data});
   function renderModels() {
-    const data = models.data || [];
-    const results = filteredModels(data);
-    setText("model-count", results.length === data.length ? data.length : `${results.length}/${data.length}`);
-    const empty = data.length ? "没有匹配的模型，请调整筛选条件" : models.error || (models.busy
-      ? "正在读取可用模型…" : !snap?.account ? "登录后可查看模型" : "暂无可用模型");
-    $("model-list").replaceChildren(...(results.length ? results.map(modelRow) : [element("li", "model-empty", empty)]));
+    catalog.render(models.error || (models.busy ? "正在读取可用模型…" :
+      !snap?.account ? "登录后可查看模型" : "暂无可用模型"));
   }
 
   function renderProviderModels(data) {
-    const select = $("dispatch-model");
-    const previous = select.value;
-    const options = (data || []).map((m) => {
-      const option = element("option", "", m.id);
-      option.value = m.id;
-      return option;
-    });
-    select.replaceChildren(...(options.length ? options : [element("option", "", "暂无可选模型")]));
-    if (options.some((o) => o.value === previous)) select.value = previous;
-    select.disabled = $("dispatch-model-btn").disabled = !options.length;
+    for (const id of ["dispatch-model", "direct-model"]) {
+      const select = $(id);
+      const previous = select.value;
+      const options = (data || []).map((m) => {
+        const option = element("option", "", m.id);
+        option.value = m.id;
+        return option;
+      });
+      select.replaceChildren(...(options.length ? options : [element("option", "", "暂无可选模型")]));
+      if (options.some((o) => o.value === previous)) select.value = previous;
+      select.disabled = $(id + "-btn").disabled = !options.length;
+      if (id === "direct-model" && previous !== select.value) resetCheck();
+    }
+    paintCheck();
   }
 
   // Quota and models settle independently. A per-resource ticket is needed
@@ -497,6 +426,8 @@
 
   async function refreshResources(resources, manual = false) {
     if (!snap?.account || !visible) return;
+    if (quotaOnly()) resources = resources.filter(r => r !== models);
+    if (!resources.length) return;
     const status = await Promise.all(resources.map(refreshResource));
     if (!manual || status.includes(null) || !visible) return;
     const failed = resources.filter((_, i) => !status[i]);
@@ -559,6 +490,16 @@
     }
     if (id === "settings") fillSettings();
     if (id === "doctor") runDoctor();
+    cancelCheck();
+    if (id === "usage") loadHistory();
+    if (id === "dispatch") finishWelcome();
+  }
+
+  let historyTicket = 0;
+  async function loadHistory() {
+    const id = ++historyTicket;
+    const rows = await request("usage_history").catch(() => null);
+    if (id === historyTicket && page === "usage") window.renderHistory(rows);
   }
 
   let diagnosis = 0;
@@ -578,6 +519,25 @@
         row.append(element("strong", color, `${check.label} · ${labels[check.status] || labels.unknown}`));
         if (check.detail) row.append(element("p", "", check.detail));
         if (check.action) row.append(element("p", "action", check.action));
+        if (check.id === "server" && check.status !== "ok" && quotaOnly()) {
+          row.replaceChildren(element("strong", "positive", "本机服务 · 纯额度模式"),
+            element("p", "", "桌面服务已按偏好关闭。查看额度无需启动服务。"));
+        }
+        if (check.id === "server" && check.status !== "ok") {
+          const action = element("button", "", quotaOnly() ? "查看纯额度设置" : "检查服务与端口设置");
+          action.addEventListener("click", () => openPage("settings"));
+          row.append(action);
+        }
+        if (check.id === "account" && check.status !== "ok") {
+          const retry = element("button", "", "登录后重新检测");
+          retry.addEventListener("click", async () => { await refresh(true); runDoctor(); });
+          row.append(retry);
+        }
+        if (check.id === "chat" && snap?.account && !quotaOnly()) {
+          const button = element("button", "", "选择模型并查看验证费用提示");
+          button.addEventListener("click", () => { openPage("home"); $("first-connect").click(); });
+          row.append(button);
+        }
         $("checks").append(row);
       }
       setText("doctor-status", result.ok ? "本机检查完成，实际对话结果可在今日用量中查看。" : "请按提示处理后重新自检。");
@@ -592,10 +552,15 @@
     if (!snap) return;
     $("port-input").value = String(snap.port);
     $("auto-start").checked = snap.auto_start;
+    $("only-quota").checked = quotaOnly();
+    $("auto-start").disabled = quotaOnly();
+    $("tray-service").checked = !!snap.preferences?.tray_service;
     $("tray-quota").checked = !!snap.preferences?.tray_quota;
     $("expiry-days").value = String(snap.preferences?.expiry_days ?? 3);
     $("low-threshold").value = String(snap.preferences?.low_credit_threshold ?? 100);
   }
+
+  $("only-quota").addEventListener("change", () => { $("auto-start").disabled = $("only-quota").checked; });
 
   function integer(id, min, max) {
     const raw = $(id).value.trim();
@@ -614,6 +579,8 @@
     const preferences = {
       ...snap.preferences,
       tray_quota: $("tray-quota").checked,
+      tray_service: $("tray-service").checked,
+      quota_only: $("only-quota").checked,
       low_credit_threshold: threshold,
       expiry_days: days,
     };
@@ -663,17 +630,80 @@
   on("refresh-btn", () => refresh(true));
   on("refresh-quota-btn", () => refresh(true, [quota]));
   on("toggle-key-btn", () => showKey(!reveal));
-  for (const id of ["copy-url-btn", "dispatch-url-btn"]) on(id, () => copy(snap?.base_url, "API 地址"));
-  for (const id of ["copy-key-btn", "dispatch-key-btn"]) on(id, () => copy(snap?.api_key, "API 密钥"));
-  on("dispatch-model-btn", () => copy($("dispatch-model").value, "模型 ID"));
-  $("model-search").addEventListener("input", renderModels);
-  $("model-filter").addEventListener("change", renderModels);
-  $("model-sort").addEventListener("change", renderModels);
-  on("favorites-btn", () => {
-    const selected = $("favorites-btn").getAttribute("aria-pressed") !== "true";
-    $("favorites-btn").setAttribute("aria-pressed", String(selected));
-    setText("favorites-btn", selected ? "★" : "☆");
-    renderModels();
+  for (const id of ["copy-url-btn", "dispatch-url-btn"]) on(id, () => copy(snap?.base_url, "API 地址", $(id)));
+  for (const id of ["copy-key-btn", "dispatch-key-btn"]) on(id, () => copy(snap?.api_key, "API 密钥", $(id)));
+  for (const id of ["dispatch-model", "direct-model"]) on(id + "-btn", () => copy($(id).value, "模型 ID", $(id + "-btn")));
+
+  const welcomeKey = "loopbuddy.welcome.v3";
+  let first = true;
+  try { first = localStorage.getItem(welcomeKey) !== "done"; } catch {}
+  function finishWelcome() {
+    first = false;
+    $("welcome").hidden = true;
+    try { localStorage.setItem(welcomeKey, "done"); } catch {}
+  }
+  function direct(open) {
+    $("direct").hidden = !open;
+    $("connect-btn").setAttribute("aria-expanded", String(open));
+    setText("connect-btn", open ? "收起直连" : "OpenAI Chat ›");
+    if (!open) { showKey(false); cancelCheck(); }
+  }
+  function search() {
+    if (!snap?.account || quotaOnly()) return;
+    finishWelcome();
+    $("model-search").focus();
+    $("model-search").select?.();
+  }
+  on("first-quota", () => { finishWelcome(); $("balance").focus(); });
+  on("first-models", search);
+  on("first-connect", () => {
+    finishWelcome();
+    direct(true);
+    $("copy-url-btn").focus();
+    $("connect").scrollIntoView?.({block: "nearest"});
+  });
+  on("connect-btn", () => { finishWelcome(); direct($("direct").hidden); });
+
+  // Revalidate the exact choice when the user confirms. Never auto-retry a metered call.
+  let pendingCheck = null, checkVersionId = 0, checking = false, checkResult = "";
+  function cancelCheck() {
+    pendingCheck = null;
+    $("verify-confirm").hidden = true;
+  }
+  function resetCheck() {
+    checkVersionId++;
+    checkResult = "";
+    cancelCheck();
+  }
+  function paintCheck() {
+    const ready = snap?.running && snap.account && !quotaOnly() && !$("direct-model").disabled;
+    $("verify-btn").disabled = !ready || checking || writing;
+    $("verify-send").disabled = !ready || checking || writing;
+    setText("verify-state", !snap?.running ? "请先打开本机服务" : checking ? "正在验证…" :
+      !ready ? "等待模型目录" : checkResult || "对话尚未验证");
+  }
+  $("direct-model").addEventListener("change", () => { resetCheck(); paintCheck(); });
+  on("verify-cancel", cancelCheck);
+  on("verify-btn", () => {
+    pendingCheck = {scope, model: $("direct-model").value, variant: snap.variant};
+    setText("verify-warning", `向 ${pendingCheck.model} 发送一次「Reply OK.」，可能消耗积分并计入本机用量。`);
+    $("verify-confirm").hidden = false;
+    $("verify-cancel").focus();
+  });
+  on("verify-send", async () => {
+    const choice = pendingCheck;
+    cancelCheck();
+    if (!choice || checking || choice.scope !== scope || choice.model !== $("direct-model").value) return;
+    checking = true;
+    const id = ++checkVersionId;
+    paintCheck();
+    try {
+      await request("verify_model", {model: choice.model, variant: choice.variant}, 25000);
+      if (id === checkVersionId) checkResult = `${clock(Date.now())} 已收到回复`;
+    } catch (err) {
+      if (id === checkVersionId) checkResult = typeof err === "string" && err.length < 80 && /^[一-鿿，。]+$/.test(err)
+        ? err : "未确认回复，请检查网络和用量";
+    } finally { checking = false; paintCheck(); }
   });
 
   // Confirm the version the user actually saw, including during a recheck.
@@ -786,6 +816,7 @@
   function closePanel() {
     panelEpoch++;
     visible = false;
+    cancelCheck();
     clearTimeout(stateTimer);
     clearTimeout(quota.timer);
     clearTimeout(models.timer);
@@ -798,6 +829,7 @@
     if (!invoke || visible) return;
     panelEpoch++;
     visible = true;
+    window.popup?.fit();
     if (useInitialState === true) refreshResources([quota, models]);
     else refresh();
     clearTimeout(stateTimer);
@@ -809,14 +841,34 @@
   }
 
   window.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+    if (event.defaultPrevented || event.isComposing) return;
+    if (page === "home" && !quotaOnly() && snap?.account &&
+        ((event.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(event.target?.tagName)) ||
+        ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k"))) {
+      event.preventDefault();
+      search();
+      return;
+    }
+    if (event.key === "ArrowDown" && event.target === $("model-search")) {
+      event.preventDefault();
+      $("model-list").querySelector?.(".model-copy")?.focus();
+      return;
+    }
+    if (event.key !== "Escape") return;
+    if (pendingCheck) return cancelCheck();
     if (confirming && !installing) showUpdate(update);
     else if (!$("cancel-rotate-btn").hidden) confirmRotation(false);
     else if (page !== "home") openPage("home");
+    else if (!$("direct").hidden) direct(false);
     else if (invoke) invoke("hide_popover").catch(() => {});
   });
   window.addEventListener("focus", openPanel);
-  window.addEventListener("blur", closePanel);
+  window.addEventListener("blur", () => {
+    showKey(false);
+    cancelCheck();
+    confirmRotation(false);
+    if (!window.popup?.isPinned()) closePanel();
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) closePanel();
     else if (document.hasFocus()) openPanel();
@@ -825,7 +877,8 @@
   if (listen) {
     const subscribe = (name, fn) => listen(name, fn).catch(() => {});
     subscribe("panel-opened", openPanel);
-    subscribe("panel-hidden", closePanel);
+    subscribe("panel-hidden", () => { window.popup?.reset(); closePanel(); });
+    subscribe("mode-settings", () => openPage("settings"));
     subscribe("update-available", (event) => {
       checkVersion++;
       showUpdate(event.payload);

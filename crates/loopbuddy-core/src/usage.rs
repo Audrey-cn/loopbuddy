@@ -1,10 +1,11 @@
-//! One local-day rollup, shared by the CLI and desktop. Never store request content.
+//! Seven local-day rollups, shared by the CLI and desktop. Never store request content.
 use crate::config::{ConfigStore, write_secret_file};
 use crate::error::Result;
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Days, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     fs,
     io::ErrorKind,
     sync::{Arc, Mutex, mpsc},
@@ -29,6 +30,57 @@ pub struct DailyUsage {
     pub last_error_at: Option<String>,
 }
 
+#[derive(Serialize)]
+pub struct UsageDay {
+    pub date: String,
+    pub requests: Option<u64>,
+    pub known_tokens: Option<u64>,
+    pub unknown_usage: Option<u64>,
+    pub incomplete: bool,
+}
+
+// Keep the latest day's fields at the top level for previous clients.
+#[derive(Default, Serialize, Deserialize)]
+struct UsageFile {
+    #[serde(flatten)]
+    latest: DailyUsage,
+    #[serde(default)]
+    history: BTreeMap<NaiveDate, Totals>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Totals {
+    requests: u64,
+    known_tokens: u64,
+    unknown_usage: u64,
+    incomplete: bool,
+}
+
+impl Totals {
+    fn merge(&mut self, day: &DailyUsage) {
+        self.requests = self.requests.saturating_add(day.requests);
+        self.known_tokens = self.known_tokens.saturating_add(day.known_tokens);
+        self.unknown_usage = self.unknown_usage.saturating_add(day.unknown_usage);
+        self.incomplete |= day.incomplete;
+    }
+}
+
+impl UsageFile {
+    fn roll_forward(&mut self, today: NaiveDate) {
+        if self.latest.date != today.to_string() {
+            if let Ok(date) = self.latest.date.parse() {
+                self.history.entry(date).or_default().merge(&self.latest);
+            }
+            self.latest = DailyUsage {
+                date: today.to_string(),
+                ..Default::default()
+            };
+        }
+        self.history
+            .retain(|date, _| (1..=6).contains(&(today - *date).num_days()));
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Outcome {
     Completed,
@@ -49,8 +101,7 @@ pub(crate) fn token_count(usage: &Value) -> Option<u64> {
 }
 
 impl DailyUsage {
-    fn add(&mut self, outcome: Outcome, tokens: Option<u64>) {
-        let now = Local::now();
+    fn add(&mut self, now: DateTime<Local>, outcome: Outcome, tokens: Option<u64>) {
         let date = now.date_naive().to_string();
         if self.date != date {
             *self = Self {
@@ -90,10 +141,10 @@ impl DailyUsage {
 }
 
 // Only a wake-up signal is queued. If the writer is busy, requests continue to
-// accumulate in a fixed-size daily delta. Never lock the delta during disk I/O.
+// accumulate in a bounded set of daily deltas. Never lock the delta during disk I/O.
 #[derive(Clone)]
 pub(crate) struct UsageWriter {
-    pending: Arc<Mutex<DailyUsage>>,
+    pending: Arc<Mutex<BTreeMap<NaiveDate, DailyUsage>>>,
     wake: mpsc::SyncSender<()>,
 }
 
@@ -101,7 +152,7 @@ impl UsageWriter {
     pub(crate) fn start(store: ConfigStore) -> (Self, oneshot::Receiver<()>) {
         let (wake, rx) = mpsc::sync_channel(1);
         let (closed, drained) = oneshot::channel();
-        let pending = Arc::new(Mutex::new(DailyUsage::default()));
+        let pending = Arc::new(Mutex::new(BTreeMap::new()));
         let batch = pending.clone();
         let target = store.clone();
         let worker = thread::Builder::new()
@@ -121,10 +172,13 @@ impl UsageWriter {
     }
 
     pub(crate) fn submit(&self, outcome: Outcome, tokens: Option<u64>) {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .add(outcome, tokens);
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Local::now();
+            let date = now.date_naive();
+            pending.retain(|day, _| (0..=6).contains(&(date - *day).num_days()));
+            pending.entry(date).or_default().add(now, outcome, tokens);
+        }
         // A full channel already contains a wake-up for this delta.
         if let Err(mpsc::TrySendError::Disconnected(_)) = self.wake.try_send(()) {
             warn!("daily usage writer unavailable");
@@ -133,33 +187,55 @@ impl UsageWriter {
 }
 
 impl ConfigStore {
-    fn daily_for(&self, date: &str) -> Result<DailyUsage> {
+    fn usage_file(&self) -> Result<UsageFile> {
         match fs::read(self.dir().join("usage.json")) {
-            Ok(bytes) => {
-                let totals: DailyUsage = serde_json::from_slice(&bytes)?;
-                if totals.date == date {
-                    return Ok(totals);
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(UsageFile::default()),
+            Err(e) => Err(e.into()),
         }
-        Ok(DailyUsage {
-            date: date.to_owned(),
-            ..Default::default()
-        })
+    }
+
+    fn incomplete_marker(&self) -> Option<String> {
+        match fs::read_to_string(self.dir().join("usage-incomplete")) {
+            Ok(marker) => Some(marker.trim().to_owned()),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(_) => Some(String::new()),
+        }
     }
 
     pub fn usage(&self) -> Result<DailyUsage> {
-        let mut day = self.daily_for(&Local::now().date_naive().to_string())?;
-        day.incomplete |= match fs::read_to_string(self.dir().join("usage-incomplete")) {
-            Ok(marker) => {
-                let text = marker.trim();
-                text == day.date || text.parse::<chrono::NaiveDate>().is_err()
-            }
-            Err(e) => e.kind() != ErrorKind::NotFound,
-        };
-        Ok(day)
+        let mut file = self.usage_file()?;
+        file.roll_forward(Local::now().date_naive());
+        file.latest.incomplete |= self.incomplete_marker().is_some_and(|marker| {
+            marker == file.latest.date || marker.parse::<NaiveDate>().is_err()
+        });
+        Ok(file.latest)
+    }
+
+    pub fn usage_history(&self) -> Result<Vec<UsageDay>> {
+        let mut file = self.usage_file()?;
+        let today = Local::now().date_naive();
+        file.roll_forward(today);
+        let marker = self
+            .incomplete_marker()
+            .map(|m| m.parse::<NaiveDate>().unwrap_or(today));
+        if file.latest.requests > 0 {
+            file.history.entry(today).or_default().merge(&file.latest);
+        }
+        Ok((0..7)
+            .rev()
+            .map(|offset| {
+                let date = today - Days::new(offset);
+                let totals = file.history.get(&date);
+                UsageDay {
+                    date: date.to_string(),
+                    requests: totals.map(|t| t.requests),
+                    known_tokens: totals.map(|t| t.known_tokens),
+                    unknown_usage: totals.map(|t| t.unknown_usage),
+                    incomplete: totals.is_some_and(|t| t.incomplete) || marker == Some(date),
+                }
+            })
+            .collect())
     }
 
     fn mark_incomplete(&self) {
@@ -197,9 +273,9 @@ impl ConfigStore {
         }
     }
 
-    fn flush_pending(&self, pending: &Mutex<DailyUsage>) -> Result<()> {
+    fn flush_pending(&self, pending: &Mutex<BTreeMap<NaiveDate, DailyUsage>>) -> Result<()> {
         // A wake-up may already have been covered by the previous flush.
-        if pending.lock().unwrap_or_else(|e| e.into_inner()).requests == 0 {
+        if pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             return Ok(());
         }
         // Collect arrivals during lock contention in the same flush. Never
@@ -209,20 +285,30 @@ impl ConfigStore {
         // A persistent failure marks this whole batch incomplete once, rather
         // than starting a second lock wait for events queued during shutdown.
         let _lock = lock?;
-        // A batch queued before midnight cannot replace the next day's data.
-        if delta.date != Local::now().date_naive().to_string() {
-            return Ok(());
+        let today = Local::now().date_naive();
+        let mut file = self.usage_file()?;
+        file.roll_forward(today);
+        for (date, day) in delta {
+            if date == today {
+                file.latest.merge(day);
+            } else if (1..=6).contains(&(today - date).num_days()) {
+                file.history.entry(date).or_default().merge(&day);
+            }
         }
-        let mut day = self.daily_for(&delta.date)?;
-        day.merge(delta);
-        write_secret_file(&self.dir().join("usage.json"), &serde_json::to_vec(&day)?)
+        if let Some(date) = self.incomplete_marker().and_then(|m| m.parse().ok())
+            && let Some(day) = file.history.get_mut(&date)
+        {
+            day.incomplete = true;
+        }
+        write_secret_file(&self.dir().join("usage.json"), &serde_json::to_vec(&file)?)
     }
 
     #[cfg(test)]
     fn record(&self, outcome: Outcome, usage: Option<&Value>) -> Result<()> {
         let mut delta = DailyUsage::default();
-        delta.add(outcome, usage.and_then(token_count));
-        self.flush_pending(&Mutex::new(delta))
+        let now = Local::now();
+        delta.add(now, outcome, usage.and_then(token_count));
+        self.flush_pending(&Mutex::new(BTreeMap::from([(now.date_naive(), delta)])))
     }
 }
 
@@ -268,12 +354,59 @@ mod tests {
         );
         assert_eq!((day.known_tokens, day.unknown_usage), (56, 2));
         assert!(day.last_success_at.is_some());
-        assert_eq!(store.daily_for("2100-12-31").unwrap().requests, 0);
+        assert_eq!(store.usage_history().unwrap()[6].requests, Some(11));
         assert!(
             !fs::read_to_string(dir.path().join("usage.json"))
                 .unwrap()
                 .contains("private")
         );
+    }
+
+    #[test]
+    fn history_rolls_legacy_data_forward_and_merges_late_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::with_dir(dir.path());
+        let today = Local::now().date_naive();
+        let yesterday = today - Days::new(1);
+        let path = dir.path().join("usage.json");
+        fs::write(
+            &path,
+            json!({
+                "date": yesterday, "requests": 1, "known_tokens": 9,
+                "last_success_at": "private", "model": "private"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(dir.path().join("usage-incomplete"), yesterday.to_string()).unwrap();
+        let rows = store.usage_history().unwrap();
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[0].date, (today - Days::new(6)).to_string());
+        assert_eq!(rows[5].known_tokens, Some(9));
+        assert_eq!(rows[6].requests, None);
+        let late = DailyUsage {
+            requests: 1,
+            unknown_usage: 1,
+            ..Default::default()
+        };
+        store
+            .flush_pending(&Mutex::new(BTreeMap::from([(yesterday, late)])))
+            .unwrap();
+        store
+            .record(Outcome::Completed, Some(&json!({"total_tokens":0})))
+            .unwrap();
+        let rows = store.usage_history().unwrap();
+        assert_eq!(rows[5].requests, Some(2));
+        assert_eq!(rows[5].unknown_usage, Some(1));
+        assert!(rows[5].incomplete);
+        assert_eq!(rows[6].known_tokens, Some(0));
+        let bytes = fs::read_to_string(path).unwrap();
+        assert!(!bytes.contains("private"));
+        let old: DailyUsage = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(old.requests, 1);
+        let mut file = store.usage_file().unwrap();
+        file.roll_forward(today + Days::new(7));
+        assert!(file.history.is_empty());
     }
 
     #[tokio::test]

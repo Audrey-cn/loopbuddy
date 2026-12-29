@@ -103,6 +103,8 @@ impl FromStr for Variant {
 #[serde(default)]
 pub struct Preferences {
     pub tray_quota: bool,
+    pub tray_service: bool,
+    pub quota_only: bool,
     pub low_credit_threshold: u32,
     pub expiry_days: u16,
 }
@@ -111,6 +113,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             tray_quota: false,
+            tray_service: false,
+            quota_only: false,
             low_credit_threshold: 100,
             expiry_days: 3,
         }

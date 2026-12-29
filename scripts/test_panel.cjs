@@ -5,7 +5,7 @@ const {readFileSync} = require("node:fs");
 const {join} = require("node:path");
 const vm = require("node:vm");
 const html = readFileSync(join(__dirname, "../ui/index.html"), "utf8");
-const js = readFileSync(join(__dirname, "../ui/app.js"), "utf8");
+const js = ["models", "history", "app"].map(name => readFileSync(join(__dirname, `../ui/${name}.js`), "utf8")).join("\n");
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 function pending() {
   let resolve, reject;
@@ -135,7 +135,7 @@ function harness({focused = true, state = {}, handlers = {}} = {}) {
     }
   }
   return {
-    $: document.getElementById, ipc, snap, calls, copied, storage, events, window, tick,
+    $: document.getElementById, ipc, snap, calls, copied, storage, events, window, tick, document,
     count: (name) => calls.filter((x) => x.command === name).length,
     click: async (id) => { elements[id].click(); await flush(); },
     text: (id) => elements[id].textContent,
@@ -226,7 +226,7 @@ test("model and quota schedule boundaries refresh once, hidden views never poll"
   assert.match(h.text("model-list"), /next/);
   await h.tick(500);
   assert.equal(h.text("quota-remaining"), "0");
-  assert.match(h.text("quota-total"), /0 credits/);
+  assert.match(h.text("quota-total"), /0 积分/);
   assert.equal(h.$("quota-bar").hidden, true);
   h.events["panel-hidden"]();
   await h.tick(3600000);
@@ -460,4 +460,103 @@ test("failed update that also fails to restart the listener shows the service re
   await h.click("install-update-btn");
   assert.match(h.text("status-label"), /已停止/);
   assert.match(h.text("update-status"), /自检/);
+});
+
+test("first-run setup groups all three copies and feedback stays on the control", async () => {
+  const h = harness();
+  await flush();
+  assert.equal(h.$("welcome").hidden, false);
+  await h.click("first-connect");
+  assert.equal(h.$("welcome").hidden, true);
+  assert.equal(h.$("direct").hidden, false);
+  for (const id of ["copy-url-btn", "copy-key-btn", "direct-model-btn"]) {
+    await h.click(id);
+    assert.match(h.$(id).className, /copied/);
+  }
+  assert.deepEqual(h.copied, [h.snap.base_url, h.snap.api_key, "alpha"]);
+  assert.equal(h.text("toast"), "");
+  await h.tick(1600);
+  assert.doesNotMatch(h.$("copy-url-btn").className, /copied/);
+  await h.click("connect-btn");
+  h.window.emit("keydown", {key: "k", ctrlKey: true, preventDefault() {}});
+  assert.equal(h.document.activeElement, h.$("model-search"));
+  await h.click("dispatch-btn");
+  await h.click("back-btn");
+  assert.equal(h.$("welcome").hidden, true);
+});
+
+test("quota-only avoids catalog reads on open, timer and manual refresh", async () => {
+  const h = harness({state:{running:false, preferences:{quota_only:true, tray_service:true}}});
+  await flush();
+  assert.equal(h.$("catalog").hidden, true);
+  assert.equal(h.$("connect").hidden, true);
+  assert.equal(h.$("power-wrap").hidden, true);
+  await h.tick(61000);
+  await h.click("refresh-btn");
+  assert.equal(h.count("refresh_models"), 0);
+  assert.equal(h.count("refresh_quota"), 3);
+  await h.click("settings-btn");
+  assert.equal(h.$("tray-service").checked, true);
+  h.$("only-quota").checked = false;
+  await h.click("save-settings-btn");
+  assert.equal(h.count("refresh_models"), 1);
+  assert.equal(h.$("catalog").hidden, false);
+  assert.equal(h.count("toggle_server"), 0);
+});
+
+test("verification is explicit, single-flight, cancelled on blur and tied to choice", async () => {
+  const answer = pending();
+  const h = harness({handlers:{verify_model: () => answer.promise}});
+  await flush();
+  await h.click("first-connect");
+  await h.click("verify-btn");
+  assert.match(h.text("verify-warning"), /alpha.*消耗积分/);
+  h.window.emit("blur");
+  await h.click("verify-send");
+  assert.equal(h.count("verify_model"), 0);
+  h.window.emit("focus");
+  await flush();
+  await h.click("verify-btn");
+  await h.click("verify-send");
+  await h.click("verify-send");
+  assert.equal(h.count("verify_model"), 1);
+  assert.equal(h.calls.find(x => x.command === "verify_model").args.model, "alpha");
+  h.$("direct-model").value = "beta";
+  h.$("direct-model").emit("change");
+  answer.resolve();
+  await flush();
+  assert.doesNotMatch(h.text("verify-state"), /已收到/);
+  await h.click("verify-btn");
+  await h.click("verify-send");
+  assert.match(h.text("verify-state"), /已收到/);
+  assert.equal(h.count("verify_model"), 2);
+});
+
+test("quota distinguishes no login, zero, unknown and a future expiry beyond warning days", async () => {
+  const h = harness({handlers:{refresh_quota:()=>({...quota,remaining:0,next_expiry_at:after(10*86400000)})}});
+  await flush();
+  assert.match(h.text("cycle"), /用完.*到期/);
+  h.ipc.refresh_quota = () => ({remaining:null});
+  await h.click("refresh-quota-btn");
+  assert.match(h.text("cycle"), /未提供/);
+  h.snap.account = null;
+  await h.click("retry-btn");
+  assert.equal(h.$("balance").hidden, true);
+  assert.equal(h.$("catalog").hidden, true);
+  assert.match(h.text("notice-text"), /登录/);
+});
+
+test("history is read on demand, doctor recovery opens settings without testing chat", async () => {
+  const h = harness({handlers:{usage_history:()=>[],doctor:()=>({ok:false,checks:[
+    {id:"server",label:"服务",status:"error",action:"检查端口"}
+  ]})}});
+  await flush();
+  assert.equal(h.count("usage_history"), 0);
+  await h.click("usage-btn");
+  assert.equal(h.count("usage_history"), 1);
+  assert.match(h.text("usage-history"), /暂不可用/);
+  await h.click("doctor-btn");
+  h.$("checks").children[0].children.at(-1).click();
+  assert.equal(h.$("settings").hidden, false);
+  assert.equal(h.count("verify_model"), 0);
 });

@@ -5,6 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>LoopBuddy</title>
     <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="models.css" />
+    <link rel="stylesheet" href="history.css" />
   </head>
   <body>
     <main class="panel">
@@ -17,8 +19,11 @@
             <span id="status-label" role="status">正在检查本机服务…</span>
           </div>
         </div>
+        <button id="pin-btn" type="button" aria-pressed="false" title="临时固定窗口">
+          <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m14 3 7 7-2 1-4 4-1 5L4 10l5-1 4-4zM9 15l-6 6"/></svg>
+        </button>
         <button id="settings-btn" type="button" title="服务与提醒设置">设置</button>
-        <label class="switch" title="启动或停止本机服务">
+        <label id="power-wrap" class="switch" title="启动或停止本机服务">
           <input type="checkbox" id="power-toggle" aria-label="本机服务" disabled />
           <span class="slider"></span>
         </label>
@@ -40,13 +45,7 @@
         </section>
 
         <div class="page" id="home">
-          <section>
-            <div class="lab-row">
-              <h2>接入</h2>
-              <button type="button" id="dispatch-btn">接入 Dispatch</button>
-              <button type="button" id="doctor-btn">自检</button>
-            </div>
-            <div class="grp">
+          <section id="identity">
               <div class="row">
                 <div class="seg" role="group" aria-label="WorkBuddy 版本">
                   <button type="button" aria-pressed="false" data-variant="cn" id="var-cn" disabled>国内版</button>
@@ -54,6 +53,51 @@
                 </div>
                 <span id="account-line" class="account">正在检查登录状态…</span>
               </div>
+            <div id="notice" class="notice" hidden>
+              <p id="notice-text" role="status"></p>
+              <button type="button" id="retry-btn">重新检测</button>
+            </div>
+          </section>
+
+          <section id="welcome" class="grp inset" hidden>
+            <strong>今天想做什么？</strong>
+            <p class="hint">可随时从首页切换，按 / 快速搜索模型。</p>
+            <div class="actions">
+              <button id="first-quota">查看额度</button>
+              <button id="first-models">找模型</button>
+              <button id="first-connect" class="primary">接入客户端</button>
+            </div>
+          </section>
+          <section id="balance" tabindex="-1">
+            <div class="lab-row">
+              <h2>剩余额度</h2>
+              <span class="stamp" id="quota-stamp" role="status"></span>
+              <button type="button" id="refresh-quota-btn" aria-label="刷新额度">刷新</button>
+            </div>
+            <div class="grp qwrap">
+              <div class="quota-line">
+                <strong id="quota-remaining">—</strong>
+                <span id="quota-total"></span>
+              </div>
+              <div class="bar" id="quota-bar" hidden aria-hidden="true"><i id="quota-bar-fill"></i></div>
+              <p class="warning" id="quota-alert" role="status" hidden></p>
+              <p id="cycle" class="hint" hidden></p>
+              <details id="pkg-details" hidden>
+                <summary>套餐明细 <span id="pkg-count"></span></summary>
+                <p id="quota-extra" hidden></p>
+                <ul id="pkg-list"></ul>
+              </details>
+            </div>
+          </section>
+
+          <section class="grp" id="connect">
+            <div class="row">
+              <strong>客户端接入</strong>
+              <button id="connect-btn" aria-expanded="false" aria-controls="direct">OpenAI Chat ›</button>
+              <button id="dispatch-btn">Dispatch ›</button>
+            </div>
+            <div id="direct" hidden>
+              <p class="hint">在客户端选择 Chat Completions，依次填写这三项。可点顶部图钉固定窗口。</p>
               <div class="row">
                 <span class="k">地址</span>
                 <code class="val mono" id="base-url">—</code>
@@ -65,42 +109,28 @@
                 <button id="toggle-key-btn" type="button" aria-label="显示密钥" disabled>显示</button>
                 <button id="copy-key-btn" type="button" aria-label="复制 API 密钥" disabled>复制</button>
               </div>
-            </div>
-            <div id="notice" class="notice" hidden>
-              <p id="notice-text" role="status"></p>
-              <button type="button" id="retry-btn">重新检测</button>
-            </div>
-          </section>
-
-          <section>
-            <div class="lab-row">
-              <h2>额度</h2>
-              <span class="stamp" id="quota-stamp" role="status"></span>
-              <button type="button" id="refresh-quota-btn" aria-label="刷新额度">刷新</button>
-            </div>
-            <div class="grp qwrap">
-              <div class="quota-line">
-                <strong id="quota-remaining">—</strong>
-                <span id="quota-total"></span>
+              <div class="row">
+                <label for="direct-model" class="k">模型 ID</label>
+                <select class="val" id="direct-model" disabled></select>
+                <button id="direct-model-btn" aria-label="复制模型 ID" disabled>复制</button>
               </div>
-              <div class="bar" id="quota-bar" hidden aria-hidden="true"><i id="quota-bar-fill"></i></div>
-              <p class="warning" id="quota-alert" role="status" hidden></p>
-              <details id="pkg-details" hidden>
-                <summary>套餐明细 <span id="pkg-count"></span></summary>
-                <p id="quota-extra" hidden></p>
-                <ul id="pkg-list"></ul>
-              </details>
+              <div id="verify-box">
+                <div class="lab-row"><span id="verify-state" role="status">对话未验证</span><button id="verify-btn" disabled>验证模型</button></div>
+                <div id="verify-confirm" hidden>
+                  <p id="verify-warning" class="warning"></p>
+                  <div class="actions"><button id="verify-cancel">取消</button><button id="verify-send" class="primary">发送一次</button></div>
+                </div>
+              </div>
             </div>
           </section>
-
-          <section class="models">
+          <section class="models" id="catalog">
             <div class="lab-row">
               <h2>模型 <span id="model-count"></span></h2>
               <span class="stamp" id="models-stamp" role="status"></span>
               <button id="refresh-btn" type="button" aria-label="刷新模型与额度">刷新全部</button>
             </div>
             <div class="filters">
-              <input id="model-search" type="search" placeholder="搜索模型" autocomplete="off" spellcheck="false" aria-label="搜索模型" />
+              <input id="model-search" type="search" placeholder="搜索模型  /" aria-keyshortcuts="/ Meta+K Control+K" autocomplete="off" spellcheck="false" aria-label="搜索模型" />
               <button id="favorites-btn" type="button" title="只看收藏" aria-label="只看收藏" aria-pressed="false">☆</button>
               <select id="model-filter" aria-label="筛选模型">
                 <option value="all">全部</option>
@@ -118,6 +148,7 @@
                 <option value="context">上下文 ↓</option>
               </select>
             </div>
+            <div id="catalog-tools"></div>
             <ul class="list grp" id="model-list" aria-label="模型列表，点选复制模型 ID">
               <li class="model-empty">等待加载模型列表…</li>
             </ul>
@@ -130,10 +161,16 @@
             <h2 id="page-title"></h2>
           </div>
           <section id="settings" hidden>
+            <h3>面板与菜单栏</h3>
+            <div class="grp">
+              <label class="row" for="only-quota">纯额度模式<input type="checkbox" id="only-quota" /></label>
+              <label class="row" for="tray-quota">显示剩余额度<input type="checkbox" id="tray-quota" /></label>
+              <label class="row" for="tray-service">显示服务状态<input type="checkbox" id="tray-service" /></label>
+            </div>
+            <p class="hint">保存纯额度模式将停止桌面服务，暂停自动启动与模型刷新。退出后可手动开启服务。</p>
             <h3>本机服务</h3>
             <div class="grp">
               <label class="row" for="auto-start"><span>打开 LoopBuddy 时启动服务</span><input type="checkbox" id="auto-start" /></label>
-              <label class="row" for="tray-quota"><span>在菜单栏显示剩余额度</span><input type="checkbox" id="tray-quota" /></label>
               <div class="row">
                 <label for="port-input">监听端口</label>
                 <input id="port-input" type="number" min="1024" max="65535" required />
@@ -149,6 +186,7 @@
             </div>
             <p class="hint">设为 0 可关闭对应提醒。面板按上次获取的额度显示提醒。</p>
             <div class="actions"><button class="primary" id="save-settings-btn" type="button">保存偏好</button></div>
+            <div class="row"><span>应用版本</span><button type="button" id="check-update-btn">检查更新</button></div>
             <h3>本地密钥</h3>
             <div class="grp inset">
               <p>轮换后，使用原密钥的客户端需要重新配置。</p>
@@ -160,7 +198,14 @@
           </section>
 
           <section id="dispatch" hidden>
-            <p>在已安装的 Dispatch 中添加供应商，选择 <b>OpenAI Chat</b>。请勿选择「WorkBuddy 客户端接管」，该选项用于相反的接入方向。</p>
+            <div class="route grp inset">
+              <strong>Claude Code / Codex</strong>
+              <span>↓　填写网关地址、网关密钥和槽位名</span>
+              <strong>Dispatch</strong>
+              <span>↓　添加 OpenAI Chat 供应商，绑定槽位</span>
+              <strong>LoopBuddy → WorkBuddy</strong>
+            </div>
+            <p class="hint">以下三项填在 Dispatch 的供应商页面。请勿选择反向的「WorkBuddy 客户端接管」。</p>
             <h3>供应商配置</h3>
             <div class="grp">
               <div class="row">
@@ -193,7 +238,8 @@
           </section>
 
           <section id="usage" hidden>
-            <p id="usage-date"></p>
+            <div id="usage-history"></div>
+            <h3 id="usage-date"></h3>
             <dl class="grp">
               <div class="row"><dt>请求</dt><dd id="usage-requests"></dd></div>
               <div class="row"><dt>已完成</dt><dd id="usage-completed"></dd></div>
@@ -204,7 +250,7 @@
             </dl>
             <p class="hint" id="last-success"></p>
             <p class="hint" id="last-failure" hidden></p>
-            <p class="hint">合计本机各进程、账号和版本的今日用量。仅统计上游返回的 tokens，未知用量不作估算。</p>
+            <p class="hint">以上统计合计同一配置目录的所有账号和地区，不保存对话内容。未知用量不作估算。</p>
             <h3>本次运行</h3>
             <dl class="grp">
               <div class="row"><dt>累计请求</dt><dd id="req-count"></dd></div>
@@ -216,10 +262,14 @@
 
       <footer class="foot">
         <button type="button" id="usage-btn" aria-label="查看今日用量详情">今日用量 ›</button>
-        <button type="button" id="check-update-btn">检查更新</button>
+        <button type="button" id="doctor-btn">自检</button>
       </footer>
+      <span class="sr-only" role="status" id="copy-status"></span>
       <div class="toast" id="toast" role="status" aria-live="polite"></div>
     </main>
+    <script src="popup.js"></script>
+    <script src="models.js"></script>
+    <script src="history.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

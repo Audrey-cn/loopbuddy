@@ -1,0 +1,23 @@
+#usage-history { margin-bottom: 16px; }
+#usage-history h3 { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+#usage-history li {
+  display: grid;
+  grid-template-columns: 3.4em minmax(32px, 1fr) minmax(6em, auto);
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  min-height: 23px;
+}
+#usage-history time { color: var(--sub); }
+#usage-history li > span:last-child { text-align: right; overflow-wrap: anywhere; }
+#usage-history .history-track {
+  background: var(--track);
+  border-radius: 4px;
+  overflow: hidden;
+}
+#usage-history .history-track span {
+  display: block;
+  height: 7px;
+  background: var(--fill);
+  border-radius: 4px;
+}

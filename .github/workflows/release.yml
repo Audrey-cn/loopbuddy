@@ -66,7 +66,10 @@ jobs:
       - name: Check panel interactions with simulated IPC
         run: |
           node --check ui/app.js
-          node --test scripts/test_panel.cjs
+          node --check ui/models.js
+          node --check ui/history.js
+          node --check ui/popup.js
+          node --test scripts/test_panel.cjs scripts/test_models.cjs scripts/test_history.cjs scripts/test_popup.cjs
 
       - name: Test release asset verification
         run: python -B -m unittest discover -s scripts -p "test_*.py"

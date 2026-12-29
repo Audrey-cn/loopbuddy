@@ -10,6 +10,7 @@ pub mod server;
 pub mod sse;
 pub mod upstream;
 pub mod usage;
+pub mod verify;
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
